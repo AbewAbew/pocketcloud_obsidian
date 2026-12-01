@@ -1,5 +1,6 @@
 import { App, TFile, EventRef, Notice } from 'obsidian';
 import PocketbookCloudHighlightsImporterPlugin from '../main';
+import { localDateString, addDays } from '../utils/dates';
 
 /**
  * Represents a single snapshot of reading progress for a book
@@ -48,6 +49,8 @@ export interface ReadingData {
     bookPageCounts: Record<string, number>;  // bookId -> actual page count
 }
 
+const MAX_ACTIVITIES = 5000;
+
 const DEFAULT_DATA: ReadingData = {
     version: 1,
     snapshots: [],
@@ -68,14 +71,14 @@ const DATA_FILE_NAME = 'reading-tracker-data.json';
  * Includes file-watching for external sync compatibility
  */
 export class ReadingDatabase {
-    private data: ReadingData = DEFAULT_DATA;
+    private data: ReadingData = JSON.parse(JSON.stringify(DEFAULT_DATA));
     private loaded = false;
 
     // File watcher state
     private fileWatcherRef: EventRef | null = null;
-    private isSaving = false; // Flag to ignore our own saves
-    private reloadDebounceTimer: NodeJS.Timeout | null = null;
-    private lastKnownModTime: number = 0;
+    private lastWrittenContent: string | null = null; // used to recognise our own saves
+    private reloadDebounceTimer: number | null = null;
+    private saveChain: Promise<void> = Promise.resolve();
 
     constructor(
         private app: App,
@@ -88,20 +91,17 @@ export class ReadingDatabase {
     startFileWatcher(): void {
         if (this.fileWatcherRef) return; // Already watching
 
-        this.fileWatcherRef = this.app.vault.on('modify', async (file) => {
+        this.fileWatcherRef = this.app.vault.on('modify', (file) => {
             if (file.path !== DATA_FILE_NAME) return;
-            if (this.isSaving) {
-                // This change was from our own save, ignore it
-                console.log('[ReadingTracker] Ignoring self-triggered file change');
-                return;
-            }
 
             // Debounce to handle rapid changes (e.g., during sync)
-            if (this.reloadDebounceTimer) {
-                clearTimeout(this.reloadDebounceTimer);
-            }
-
-            this.reloadDebounceTimer = setTimeout(async () => {
+            if (this.reloadDebounceTimer) window.clearTimeout(this.reloadDebounceTimer);
+            this.reloadDebounceTimer = window.setTimeout(async () => {
+                if (!(file instanceof TFile)) return;
+                const content = await this.app.vault.read(file);
+                // Our own save (or no real change) - nothing to do.
+                if (content === this.lastWrittenContent) return;
+                if (content.trim() === JSON.stringify(this.data, null, 2).trim()) return;
                 console.log('[ReadingTracker] External file change detected, reloading data...');
                 await this.reloadFromDisk();
                 new Notice('📚 Reading data synced from another device');
@@ -120,7 +120,7 @@ export class ReadingDatabase {
             this.fileWatcherRef = null;
         }
         if (this.reloadDebounceTimer) {
-            clearTimeout(this.reloadDebounceTimer);
+            window.clearTimeout(this.reloadDebounceTimer);
             this.reloadDebounceTimer = null;
         }
         console.log('[ReadingTracker] File watcher stopped');
@@ -153,8 +153,9 @@ export class ReadingDatabase {
             if (content) {
                 const parsed = JSON.parse(content);
                 // Deep merge or specific property merge to avoid reference issues
+                this.lastWrittenContent = content;
                 this.data = {
-                    ...DEFAULT_DATA,
+                    ...JSON.parse(JSON.stringify(DEFAULT_DATA)),
                     ...parsed,
                     // Ensure bookPageCounts is merged correctly if it exists in parsed, or new object if not
                     bookPageCounts: parsed.bookPageCounts || {}
@@ -176,24 +177,27 @@ export class ReadingDatabase {
      * Save data to the JSON file
      */
     async save(): Promise<void> {
-        this.isSaving = true; // Mark that we're saving to ignore file watcher
+        // Serialise saves so two quick saves never interleave.
+        this.saveChain = this.saveChain.then(() => this.writeNow(), () => this.writeNow());
+        return this.saveChain;
+    }
+
+    private async writeNow(): Promise<void> {
         try {
             const content = JSON.stringify(this.data, null, 2);
+            if (content === this.lastWrittenContent) return; // nothing changed
+            this.lastWrittenContent = content;
             const file = this.app.vault.getAbstractFileByPath(DATA_FILE_NAME);
 
             if (file instanceof TFile) {
                 await this.app.vault.modify(file, content);
+            } else if (await this.app.vault.adapter.exists(DATA_FILE_NAME)) {
+                await this.app.vault.adapter.write(DATA_FILE_NAME, content);
             } else {
                 await this.app.vault.create(DATA_FILE_NAME, content);
             }
-            console.log('[ReadingTracker] Data saved successfully.');
         } catch (e) {
             console.error('[ReadingTracker] Failed to save data:', e);
-        } finally {
-            // Reset flag after a short delay to ensure file watcher event has passed
-            setTimeout(() => {
-                this.isSaving = false;
-            }, 100);
         }
     }
 
@@ -210,7 +214,7 @@ export class ReadingDatabase {
      * Get the current date as ISO string (YYYY-MM-DD)
      */
     private getTodayDate(): string {
-        return new Date().toISOString().split('T')[0];
+        return localDateString();
     }
 
     /**
@@ -227,13 +231,16 @@ export class ReadingDatabase {
         await this.ensureLoaded();
 
         // Use occurredAt date if provided, otherwise today
-        const today = occurredAt ? new Date(occurredAt).toISOString().split('T')[0] : this.getTodayDate();
-        const timestamp = occurredAt ? new Date(occurredAt).getTime() : Date.now();
+        const occurred = occurredAt ? new Date(occurredAt) : null;
+        const validOccurred = occurred && !isNaN(occurred.getTime()) && occurred.getTime() <= Date.now() + 60000;
+        const today = validOccurred ? localDateString(occurred!) : this.getTodayDate();
+        const timestamp = validOccurred ? occurred!.getTime() : Date.now();
 
         const bookId = book.fast_hash;
         const progress = book.read_percent ?? parseFloat(book.percent || '0') ?? 0;
         const status = book.read_status || 'unknown';
-        const authors = book.metadata?.authors || '';
+        const rawAuthors: unknown = book.metadata?.authors;
+        const authors = Array.isArray(rawAuthors) ? rawAuthors.join(', ') : ((rawAuthors as string) || '');
 
         // Find the most recent snapshot for this book
         const previousSnapshots = this.data.snapshots
@@ -330,9 +337,9 @@ export class ReadingDatabase {
             }
             this.data.activities.push(activity);
 
-            // Keep only last 365 activities (enough for a full year of calendar data)
-            if (this.data.activities.length > 365) {
-                this.data.activities = this.data.activities.slice(-365);
+            // Keep a long history (years of heatmap/calendar data) but bound the file size
+            if (this.data.activities.length > MAX_ACTIVITIES) {
+                this.data.activities = this.data.activities.slice(-MAX_ACTIVITIES);
             }
         }
 
@@ -413,9 +420,7 @@ export class ReadingDatabase {
     async getReadingHistory(days: number): Promise<Map<string, ReadingActivity[]>> {
         await this.ensureLoaded();
 
-        const cutoffDate = new Date();
-        cutoffDate.setDate(cutoffDate.getDate() - days);
-        const cutoffStr = cutoffDate.toISOString().split('T')[0];
+        const cutoffStr = addDays(this.getTodayDate(), -days);
 
         const historyByDate = new Map<string, ReadingActivity[]>();
 
@@ -435,41 +440,77 @@ export class ReadingDatabase {
      */
     async getStreaks(): Promise<StreakData> {
         await this.ensureLoaded();
-        return { ...this.data.streaks };
+        // A streak is only "current" if the last reading day was today or yesterday.
+        const s = { ...this.data.streaks };
+        const today = this.getTodayDate();
+        if (s.lastReadDate && s.lastReadDate !== today && s.lastReadDate !== addDays(today, -1)) {
+            s.current = 0;
+        }
+        return s;
     }
 
     /**
-     * Update streak data
+     * Days on which real reading happened (excludes the first sync of already-finished books).
      */
-    async updateStreaks(hasReadToday: boolean): Promise<void> {
-        await this.ensureLoaded();
-
-        const today = this.getTodayDate();
-        const yesterday = new Date();
-        yesterday.setDate(yesterday.getDate() - 1);
-        const yesterdayStr = yesterday.toISOString().split('T')[0];
-
-        if (hasReadToday) {
-            if (this.data.streaks.lastReadDate === yesterdayStr) {
-                // Continuing streak
-                this.data.streaks.current += 1;
-            } else if (this.data.streaks.lastReadDate !== today) {
-                // Starting new streak (or first read of today after break)
-                this.data.streaks.current = 1;
-            }
-            // If lastReadDate === today, don't increment (already counted today)
-
-            this.data.streaks.lastReadDate = today;
-
-            // Update longest streak
-            if (this.data.streaks.current > this.data.streaks.longest) {
-                this.data.streaks.longest = this.data.streaks.current;
-            }
-        } else if (this.data.streaks.lastReadDate !== today &&
-            this.data.streaks.lastReadDate !== yesterdayStr) {
-            // Streak broken (last read was more than 1 day ago)
-            this.data.streaks.current = 0;
+    getReadingDays(): Set<string> {
+        const days = new Set<string>();
+        for (const a of this.data.activities) {
+            if (a.type === 'started' && (a.newProgress ?? 0) >= 100) continue;
+            days.add(a.date);
         }
+        return days;
+    }
+
+    /**
+     * Recalculate streaks from the activity history (robust against missed syncs,
+     * restarts and multiple devices - unlike counting up one day per sync).
+     */
+    async updateStreaks(_hasReadToday?: boolean): Promise<void> {
+        await this.ensureLoaded();
+        const days = this.getReadingDays();
+        const today = this.getTodayDate();
+
+        // current: consecutive days ending today (or yesterday - today may still come)
+        let cursor = days.has(today) ? today : addDays(today, -1);
+        let current = 0;
+        while (days.has(cursor)) {
+            current++;
+            cursor = addDays(cursor, -1);
+        }
+
+        // longest run anywhere in history
+        let longest = 0;
+        for (const day of days) {
+            if (days.has(addDays(day, -1))) continue; // not the start of a run
+            let len = 0;
+            let d = day;
+            while (days.has(d)) {
+                len++;
+                d = addDays(d, 1);
+            }
+            longest = Math.max(longest, len);
+        }
+
+        const sorted = [...days].sort();
+        this.data.streaks = {
+            current,
+            longest: Math.max(longest, this.data.streaks?.longest || 0, current),
+            lastReadDate: sorted[sorted.length - 1] || '',
+        };
+    }
+
+    /**
+     * Remove only today's activities (and today's snapshots, so the next sync re-measures today).
+     */
+    async clearTodayActivities(): Promise<number> {
+        await this.ensureLoaded();
+        const today = this.getTodayDate();
+        const before = this.data.activities.length;
+        this.data.activities = this.data.activities.filter(a => a.date !== today);
+        this.data.snapshots = this.data.snapshots.filter(s => s.date !== today);
+        await this.updateStreaks();
+        await this.save();
+        return before - this.data.activities.length;
     }
 
     /**
@@ -565,13 +606,9 @@ export class ReadingDatabase {
         const originalSnapshotCount = this.data.snapshots.length;
         this.data.snapshots = this.data.snapshots.filter(s => s.bookId !== bookId);
 
-        // Recalculate streaks since we removed history
-        // This is complex because we'd need to replay history. 
-        // For now, we'll just accept that removing a book might leave streaks slightly inaccurate 
-        // until the next full recalculation, or we could try to rebuild streaks.
-        // A simple "reset and replay" might be too heavy here, so we will just save.
-        // Ideally, we should re-verify streaks. Let's reset relevant streak data if it was the last read book?
-        // For safety/simplicity, we just remove the data.
+        // Streaks are derived from history, so they can simply be recomputed.
+        this.data.streaks.longest = 0;
+        await this.updateStreaks();
 
         console.log(`[ReadingTracker] Removed ${originalActivityCount - this.data.activities.length} activities and ${originalSnapshotCount - this.data.snapshots.length} snapshots for book ${bookId}`);
         await this.save();

@@ -35,8 +35,12 @@ export interface BookWithProgress {
 export class ReadingStats {
     constructor(
         private database: ReadingDatabase,
-        private estimatedPagesPerBook: number = 300
+        private pagesPerBookSetting: () => number = () => 300
     ) { }
+
+    private get estimatedPagesPerBook(): number {
+        return this.pagesPerBookSetting() || 300;
+    }
 
     /**
      * Filter books that are currently being read (progress > 0 and < 100)
@@ -178,9 +182,8 @@ export class ReadingStats {
 
         // Count completed books directly from the current book list
         // This ensures books completed before tracking started are counted
-        const completedBooks = this.getBooksCompleted(books);
-        const booksReadThisYear = completedBooks.length; // For now, count all completed books
-        const booksReadThisMonth = completedBooks.length; // TODO: Filter by completion date when available
+        const booksReadThisYear = await this.database.getBooksFinishedInYear(currentYear);
+        const booksReadThisMonth = await this.database.getBooksFinishedInMonth(currentYear, currentMonth);
 
         const currentlyReading = this.getBooksCurrentlyReading(books).length;
         const estimatedPagesToday = await this.getEstimatedPagesToday();
@@ -274,7 +277,7 @@ export class ReadingStats {
     /**
      * Calculate reading velocity (pages per day over last N days)
      */
-    async getReadingVelocity(days: number = 7): Promise<number> {
+    async getReadingVelocity(days: number = 14): Promise<number> {
         const history = await this.database.getReadingHistory(days);
         const bookPageCounts = await this.database.getAllBookPageCounts();
 
@@ -300,7 +303,8 @@ export class ReadingStats {
         if (velocity <= 0) return null;
 
         const remainingProgress = 100 - currentProgress;
-        const remainingPages = (remainingProgress / 100) * this.estimatedPagesPerBook;
+        const pageCount = (await this.database.getBookPageCount(bookId)) || this.estimatedPagesPerBook;
+        const remainingPages = (remainingProgress / 100) * pageCount;
 
         return Math.ceil(remainingPages / velocity);
     }

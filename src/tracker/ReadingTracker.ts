@@ -4,6 +4,8 @@ import { ReadingDatabase, ReadingActivity } from './ReadingDatabase';
 import { ReadingStats, DashboardStats, BookWithProgress } from './ReadingStats';
 import { PocketbookCloudBook } from '../apiclient';
 import { WishlistManager, WishlistBook } from './WishlistManager';
+import { bookProgress, authorString, sanitizeFileName } from '../utils/books';
+import { normalizePath } from 'obsidian';
 
 /**
  * Core tracking logic that integrates with the sync process
@@ -21,7 +23,7 @@ export class ReadingTracker {
         this.database = new ReadingDatabase(app, plugin);
         this.stats = new ReadingStats(
             this.database,
-            plugin.settings.estimatedPagesPerBook || 300
+            () => plugin.settings.estimatedPagesPerBook || 300
         );
         this.wishlistManager = new WishlistManager(app, plugin);
     }
@@ -32,6 +34,41 @@ export class ReadingTracker {
     async initialize(): Promise<void> {
         await this.database.load();
         this.database.startFileWatcher(); // Watch for external changes (e.g., from Remotely Save)
+        await this.loadLibraryCache();
+    }
+
+    private get libraryCachePath(): string {
+        return normalizePath(`${this.plugin.settings.cacheFolder || 'PocketbookCache'}/library.json`);
+    }
+
+    /** The last known book list, so the dashboard can render instantly (and offline) after a restart. */
+    private async loadLibraryCache(): Promise<void> {
+        try {
+            const adapter = this.app.vault.adapter;
+            if (await adapter.exists(this.libraryCachePath)) {
+                const parsed = JSON.parse(await adapter.read(this.libraryCachePath));
+                if (Array.isArray(parsed?.books)) this.cachedBooks = parsed.books;
+            }
+        } catch (e) {
+            console.warn('[ReadingTracker] Could not read library cache:', e);
+        }
+    }
+
+    private async saveLibraryCache(): Promise<void> {
+        try {
+            const adapter = this.app.vault.adapter;
+            const folder = normalizePath(this.plugin.settings.cacheFolder || 'PocketbookCache');
+            if (!(await adapter.exists(folder))) await this.app.vault.createFolder(folder);
+            await adapter.write(this.libraryCachePath, JSON.stringify({ savedAt: new Date().toISOString(), books: this.cachedBooks }));
+        } catch (e) {
+            console.warn('[ReadingTracker] Could not write library cache:', e);
+        }
+    }
+
+    /** Store a fresh book list from the API (also used when tracking is disabled). */
+    async setLibrary(books: PocketbookCloudBook[]): Promise<void> {
+        this.cachedBooks = books;
+        await this.saveLibraryCache();
     }
 
     /**
@@ -52,7 +89,7 @@ export class ReadingTracker {
         console.log('[ReadingTracker] Processing sync with', books.length, 'books');
 
         // Cache books for dashboard use
-        this.cachedBooks = books;
+        await this.setLibrary(books);
 
         const activities: ReadingActivity[] = [];
 
@@ -78,10 +115,8 @@ export class ReadingTracker {
             }
         }
 
-        // Update streaks based on today's activity
-        const hasReadToday = activities.length > 0 ||
-            (await this.database.getTodayActivity()).length > 0;
-        await this.database.updateStreaks(hasReadToday);
+        // Streaks are recomputed from the full reading history
+        await this.database.updateStreaks();
 
         // Update last sync timestamp
         await this.database.updateLastSync();
@@ -99,11 +134,14 @@ export class ReadingTracker {
      * Show notifications for reading activities
      */
     private async notifyActivities(activities: ReadingActivity[]): Promise<void> {
+        // A brand-new install "starts" every book at once - don't celebrate that.
+        if (activities.length > 0 && activities.every(a => a.type === 'started')) return;
         const finished = activities.filter(a => a.type === 'finished');
         const progress = activities.filter(a => a.type === 'progress');
 
         if (finished.length > 0) {
-            new Notice(`🎉 Congratulations! You finished "${finished[0].title}"!`);
+            const more = finished.length > 1 ? ` and ${finished.length - 1} more` : '';
+            new Notice(`🎉 Congratulations! You finished "${finished[0].title}"${more}!`, 8000);
         }
 
         if (progress.length > 0) {
@@ -278,8 +316,22 @@ export class ReadingTracker {
      * Get currently reading books with covers
      */
     async getCurrentlyReadingWithCovers(): Promise<BookWithProgress[]> {
-        const readingBooks = this.stats.getBooksCurrentlyReading(this.cachedBooks);
+        // Most recently read first
+        const lastRead = new Map<string, number>();
+        for (const a of this.database.getAllActivities()) {
+            lastRead.set(a.bookId, Math.max(lastRead.get(a.bookId) || 0, a.timestamp || Date.parse(a.date) || 0));
+        }
+        const readingBooks = [...this.stats.getBooksCurrentlyReading(this.cachedBooks)].sort((a, b) => {
+            const ta = lastRead.get(a.fast_hash) || Date.parse(a.mtime || '') || 0;
+            const tb = lastRead.get(b.fast_hash) || Date.parse(b.mtime || '') || 0;
+            return tb - ta;
+        });
         return this.enrichBooksWithCovers(readingBooks);
+    }
+
+    /** Estimated days to finish a book at the recent reading pace (null if no pace yet). */
+    async getDaysToFinish(bookId: string, progress: number): Promise<number | null> {
+        return this.stats.getEstimatedDaysToFinish(bookId, progress);
     }
 
     /**
@@ -290,9 +342,8 @@ export class ReadingTracker {
         const bookPageCounts = await this.database.getAllBookPageCounts();
 
         return books.map(book => {
-            const progress = (book as any).read_percent ?? parseFloat((book as any).percent || '0') ?? 0;
-            const sanitizedTitle = book.title.replace(/[\\/:*?"<>|]/g, "");
-            const localCoverPath = `${coversFolder}/${sanitizedTitle}.jpg`;
+            const progress = bookProgress(book);
+            const localCoverPath = normalizePath(`${coversFolder}/${sanitizeFileName(book.title)}.jpg`);
 
             // Check if local cover exists
             const coverFile = this.app.vault.getAbstractFileByPath(localCoverPath);
@@ -304,7 +355,7 @@ export class ReadingTracker {
             return {
                 bookId: book.fast_hash,
                 title: book.title,
-                authors: book.metadata?.authors || '',
+                authors: authorString(book),
                 progress,
                 status: book.read_status,
                 coverUrl: book.metadata?.cover?.[0]?.path,
@@ -316,72 +367,39 @@ export class ReadingTracker {
     }
 
     /**
-     * Get a random highlight from the import folder
+     * Get a random highlight from the imported notes.
+     * Understands the plugin's %%begin-highlight%% blocks (any template) and plain [!quote] callouts.
      */
     async getRandomHighlight(): Promise<{ text: string; title: string; path: string } | null> {
-        const importFolder = this.plugin.settings.import_folder.replace(/^\//, ''); // Normalized path
-        const folder = this.app.vault.getAbstractFileByPath(importFolder);
-
-        if (!folder || !(folder as any).children) {
-            return null;
-        }
-
-        // Get all markdown files in the folder
-        // We use a simple recursive approach or just list children if flat
-        // Let's assume flat for now based on settings "Import Folder"
-        // But better to use `getMarkdownFiles()` which covers subfolders if the API allows or just iterate children
-        let files: TFile[] = [];
-
-        // Helper to collect files recursively
-        const collectFiles = (folder: any) => {
-            if (folder.children) {
-                for (const child of folder.children) {
-                    if (child instanceof TFile && child.extension === 'md') {
-                        files.push(child);
-                    } else if (child.children) { // is folder
-                        collectFiles(child);
-                    }
-                }
-            }
-        };
-
-        collectFiles(folder);
-
+        const importFolder = normalizePath(this.plugin.settings.import_folder || '/');
+        const prefix = importFolder === '/' ? '' : importFolder + '/';
+        const files = this.app.vault.getMarkdownFiles().filter(f => !prefix || f.path.startsWith(prefix));
         if (files.length === 0) return null;
 
-        // Try up to 5 random files to find a highlight
-        for (let i = 0; i < 5; i++) {
-            const randomFile = files[Math.floor(Math.random() * files.length)];
-            const content = await this.app.vault.read(randomFile);
+        const shuffled = [...files].sort(() => Math.random() - 0.5).slice(0, 12);
+        for (const file of shuffled) {
+            const content = await this.app.vault.cachedRead(file);
+            const candidates: string[] = [];
 
-            // Regex to find blockquotes: > [!quote] ... or just > ...
-            // The template uses > [!quote] usually.
-            // Let's look for callouts or standard quotes
-            const highlightRegex = />\s*\[!quote\]\s*\n(>.*(\n|$))+/g;
-            // Simplified regex: Look for lines starting with > that are NOT frontmatter
-            // Actually, let's just find "any quote block"
-            // The user's template might vary. Assuming Callouts from standard template.
+            const blockRegex = /%%begin-highlight-[^%]+%%([\s\S]*?)%%end-highlight-[^%]+%%/g;
+            let m: RegExpExecArray | null;
+            while ((m = blockRegex.exec(content)) !== null) {
+                const quote = /> ?\[!quote\][^\n]*\n((?:>.*(?:\n|$))+)/.exec(m[1]);
+                if (quote) candidates.push(quote[1]);
+            }
+            if (candidates.length === 0) {
+                const callouts = content.match(/> ?\[!quote\][^\n]*\n((?:>.*(?:\n|$))+)/g) || [];
+                candidates.push(...callouts.map(c => c.replace(/^> ?\[!quote\][^\n]*\n/, '')));
+            }
 
-            const matches = content.match(/>\s*\[!quote\][\s\S]*?(?=\n\n|$)/g);
-
-            if (matches && matches.length > 0) {
-                const randomBlock = matches[Math.floor(Math.random() * matches.length)];
-                // Clean up the text
-                const text = randomBlock
-                    .replace(/>\s*\[!quote\]\s*/, '') // remove header
-                    .replace(/^>\s*/gm, '') // remove > from lines
-                    .trim();
-
-                if (text.length > 10 && text.length < 500) { // Filter snippet size
-                    return {
-                        text,
-                        title: randomFile.basename,
-                        path: randomFile.path
-                    };
-                }
+            const cleaned = candidates
+                .map(c => c.replace(/^> ?/gm, '').trim())
+                .filter(t => t.length > 15 && t.length < 600);
+            if (cleaned.length > 0) {
+                const title = (this.app.metadataCache.getFileCache(file)?.frontmatter?.title as string) || file.basename;
+                return { text: cleaned[Math.floor(Math.random() * cleaned.length)], title, path: file.path };
             }
         }
-
         return null;
     }
 

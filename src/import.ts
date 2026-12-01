@@ -1,89 +1,323 @@
-import { requestUrl, App, Notice, TFile, stringifyYaml } from 'obsidian';
-import { PocketbookCloudApiClient, PocketbookCloudLoginClient } from './apiclient';
+import { App, Notice, TFile, normalizePath, parseYaml } from 'obsidian';
+import { PocketbookCloudApiClient, PocketbookCloudBook, PocketbookCloudLoginClient, PocketbookCloudNote } from './apiclient';
 import { TemplatingService } from './templating';
 import PocketbookCloudHighlightsImporterPlugin from './main';
 import { PocketbookCloudHighlightsImporterPluginSettings } from './settings';
 import { OpenLibraryClient } from './openlibrary';
+import { mapLimit } from './utils/concurrency';
+import { bookProgress, sanitizeFileName } from './utils/books';
 
 const CFI = require('epub-cfi-resolver');
 
-export class PocketbookCloudHighlightsImporter {
-  login_client: PocketbookCloudLoginClient;
-  api_client: PocketbookCloudApiClient;
-  ol_client: OpenLibraryClient;
+export interface SyncOptions {
+  /** Background (auto) sync: no progress popups, only a summary if something new arrived. */
+  silent?: boolean;
+}
 
+export interface SyncResult {
+  books: number;
+  notesCreated: number;
+  notesUpdated: number;
+  newHighlights: number;
+  failed: { title: string; error: string }[];
+  durationMs: number;
+}
+
+interface EnrichmentData {
+  rating: number | null;
+  subjects: string[];
+  description: string;
+  pages: number | null;
+  fetchedAt: string;
+}
+
+const BOOK_CONCURRENCY = 3;
+const HIGHLIGHT_CONCURRENCY = 6;
+
+export class PocketbookCloudHighlightsImporter {
+  ol_client: OpenLibraryClient;
   templating_service: TemplatingService;
 
+  private running: Promise<SyncResult> | null = null;
+  private enrichmentCache: Record<string, EnrichmentData> | null = null;
+  private _api: { login: PocketbookCloudLoginClient; api: PocketbookCloudApiClient } | null = null;
+
   constructor(private app: App, private plugin: PocketbookCloudHighlightsImporterPlugin, private settings: PocketbookCloudHighlightsImporterPluginSettings) {
-    this.login_client = new PocketbookCloudLoginClient(
-      plugin,
-      settings.username,
-      null,
-      settings.shop_name,
-      settings.access_token,
-      settings.refresh_token,
-      settings.access_token_valid_until
-    );
-    this.api_client = new PocketbookCloudApiClient(this.login_client);
     this.ol_client = new OpenLibraryClient();
     this.templating_service = new TemplatingService();
   }
 
-  async importHighlights() {
-    new Notice('Importing highlights...');
-    const books = await this.api_client.getBooks();
+  /** API client, always built from the current settings (login may have changed them). */
+  get api_client(): PocketbookCloudApiClient {
+    const s = this.plugin.settings;
+    // Rebuild when the account or login changes (log in / log out / token renewal)
+    const signature = `${s.username}|${s.refresh_token}|${s.access_token ? 'token' : 'none'}`;
+    if (!this._api || (this._api as any).signature !== signature) {
+      const login = new PocketbookCloudLoginClient(
+        this.plugin,
+        s.username,
+        null,
+        s.shop_name,
+        s.access_token,
+        s.refresh_token,
+        new Date(s.access_token_valid_until)
+      );
+      this._api = { login, api: new PocketbookCloudApiClient(login) };
+      (this._api as any).signature = signature;
+    }
+    return this._api.api;
+  }
 
-    // Record reading progress snapshots if tracking is enabled
-    if (this.settings.enableTracking && this.plugin.tracker) {
+  get isRunning(): boolean {
+    return this.running !== null;
+  }
+
+  /**
+   * Sync the library: record reading progress and import new highlights.
+   * Concurrent calls share the same run.
+   */
+  async importHighlights(options: SyncOptions = {}): Promise<SyncResult> {
+    if (this.running) {
+      if (!options.silent) new Notice('A sync is already running…');
+      return this.running;
+    }
+    this.running = this.runSync(options).finally(() => {
+      this.running = null;
+    });
+    return this.running;
+  }
+
+  private async runSync({ silent = false }: SyncOptions): Promise<SyncResult> {
+    const started = Date.now();
+    const settings = this.plugin.settings;
+    const result: SyncResult = { books: 0, notesCreated: 0, notesUpdated: 0, newHighlights: 0, failed: [], durationMs: 0 };
+
+    const notice = silent ? null : new Notice('📚 Connecting to Pocketbook Cloud…', 0);
+    const setStatus = (text: string) => {
+      notice?.setMessage(text);
+      this.plugin.events.trigger('sync-progress', text);
+    };
+    this.plugin.events.trigger('sync-start');
+
+    try {
+      const books = await this.api_client.getBooks();
+      result.books = books.length;
+
+      // Reading progress / tracker (also keeps the dashboard's book list fresh)
       try {
-        await this.plugin.tracker.onSync(books);
+        if (settings.enableTracking) await this.plugin.tracker.onSync(books);
+        else await this.plugin.tracker.setLibrary(books);
       } catch (e) {
         console.error('[Pocketbook] Tracker sync failed:', e);
       }
-    }
 
-    for (const book of books) {
-      new Notice(`Importing ${book.title}`);
-      const highlightIds = await this.api_client.getHighlightIdsForBook(book.fast_hash);
+      let done = 0;
+      setStatus(`📚 Syncing ${books.length} books…`);
+      await mapLimit(
+        books,
+        BOOK_CONCURRENCY,
+        async book => {
+          const outcome = await this.syncBook(book);
+          result.newHighlights += outcome.newHighlights;
+          if (outcome.created) result.notesCreated++;
+          else if (outcome.updated) result.notesUpdated++;
+          done++;
+          setStatus(`📚 Syncing ${done}/${books.length} · ${book.title}`);
+        },
+        (book, error) => {
+          done++;
+          const message = error instanceof Error ? error.message : String(error);
+          console.error(`[Pocketbook] Failed to sync "${book.title}":`, error);
+          result.failed.push({ title: book.title, error: message });
+        }
+      );
 
-      const rawHighlights = await Promise.all(highlightIds.map(highlightInfo => this.api_client.getHighlight(highlightInfo.uuid, book.fast_hash)));
+      await this.saveEnrichmentCache();
 
-      // Filter out empty highlights
-      const highlights = rawHighlights.filter(h => (h.quotation?.text && h.quotation.text.trim().length > 0) || (h.note?.text && h.note.text.trim().length > 0));
-
-      if (highlights.length > 0) {
-        await this.createOrUpdateBookFile(book, highlights);
+      try {
+        this.plugin.goodreads?.prune(books);
+        await this.plugin.saveCache();
+      } catch (e) {
+        console.warn('[Pocketbook] Pruning failed:', e);
       }
-    }
-
-    // Update status bar after sync
-    if (this.plugin.updateStatusBar) {
       await this.plugin.updateStatusBar();
-    }
-
-    // Prune Cache (Garbage Collection)
-    try {
-      if (this.plugin.goodreads) {
-        this.plugin.goodreads.prune(books);
-        if (this.plugin.saveCache) await this.plugin.saveCache();
-      }
     } catch (e) {
-      console.warn('[Pocketbook] Pruning failed:', e);
+      notice?.hide();
+      const message = e instanceof Error ? e.message : String(e);
+      new Notice(`❌ Sync failed: ${message}`, 10000);
+      this.plugin.events.trigger('sync-end', null);
+      throw e;
     }
 
-    new Notice('Import done');
+    result.durationMs = Date.now() - started;
+    this.plugin.settings.lastSyncResult = {
+      at: new Date().toISOString(),
+      books: result.books,
+      newHighlights: result.newHighlights,
+      failed: result.failed.length,
+    };
+    await this.plugin.saveData(this.plugin.settings);
+
+    const summary = this.summarize(result);
+    if (notice) {
+      notice.setMessage(summary);
+      window.setTimeout(() => notice.hide(), 6000);
+    } else if (result.newHighlights > 0 || result.notesCreated > 0) {
+      new Notice(summary, 6000);
+    }
+    this.plugin.events.trigger('sync-end', result);
+    return result;
   }
 
-  private async createOrUpdateBookFile(book: any, highlights: any[]) {
-    // 1. Prepare Metadata Context
-    // Extract embedded IDs
+  private summarize(r: SyncResult): string {
+    const parts = [`✅ Synced ${r.books} book${r.books === 1 ? '' : 's'}`];
+    if (r.newHighlights > 0) parts.push(`${r.newHighlights} new highlight${r.newHighlights === 1 ? '' : 's'}`);
+    if (r.notesCreated > 0) parts.push(`${r.notesCreated} new note${r.notesCreated === 1 ? '' : 's'}`);
+    if (r.newHighlights === 0 && r.notesCreated === 0) parts.push('no new highlights');
+    let text = parts.join(' · ');
+    if (r.failed.length > 0) {
+      text += `\n⚠️ ${r.failed.length} failed: ${r.failed.slice(0, 3).map(f => f.title).join(', ')}${r.failed.length > 3 ? '…' : ''} (see console)`;
+    }
+    return text;
+  }
+
+  /**
+   * Import highlights of one book. Only highlights that are not yet in the note are downloaded.
+   */
+  private async syncBook(book: PocketbookCloudBook): Promise<{ created: boolean; updated: boolean; newHighlights: number }> {
+    const none = { created: false, updated: false, newHighlights: 0 };
+    const highlightIds = await this.api_client.getHighlightIdsForBook(book.fast_hash);
+
+    const baseContext = this.buildContext(book, null, null);
+    const filePath = await this.resolveNotePath(baseContext);
+    const existingFile = this.app.vault.getAbstractFileByPath(filePath);
+    const file = existingFile instanceof TFile ? existingFile : null;
+
+    if (!file && highlightIds.length === 0) return none;
+
+    const existingContent = file ? await this.app.vault.read(file) : '';
+    const existingIds = new Set<string>();
+    for (const m of existingContent.matchAll(/%%begin-highlight-(.+?)%%/g)) existingIds.add(m[1]);
+
+    const newIds = highlightIds.filter(h => !existingIds.has(h.uuid));
+    const fetched = await mapLimit(newIds, HIGHLIGHT_CONCURRENCY, h => this.api_client.getHighlight(h.uuid, book.fast_hash));
+    const highlights = fetched.filter(
+      (h): h is PocketbookCloudNote =>
+        !!h && ((h.quotation?.text?.trim().length ?? 0) > 0 || (h.note?.text?.trim().length ?? 0) > 0)
+    );
+
+    if (!file && highlights.length === 0) return none;
+
+    // Metadata enrichment (cached - Open Library is only asked once per book)
+    const coverPath = await this.ensureCover(book);
+    const enrichment = await this.getEnrichment(book);
+    const context = this.buildContext(book, enrichment, coverPath);
+
+    const pageTemplate = this.settings.page_template.trim().length > 0 ? this.settings.page_template : TemplatingService.getDefaultPageTemplate();
+    const renderedHighlights = await this.renderHighlights(book, highlights);
+
+    if (!file) {
+      const folder = normalizePath(this.settings.import_folder || '/');
+      if (folder !== '/' && !this.app.vault.getAbstractFileByPath(folder)) await this.app.vault.createFolder(folder);
+      let content = await this.templating_service.render(pageTemplate, context);
+      if (!content.endsWith('\n')) content += '\n';
+      content += renderedHighlights.map(h => h + '\n\n---\n\n').join('');
+      await this.app.vault.create(filePath, content);
+      return { created: true, updated: false, newHighlights: highlights.length };
+    }
+
+    // Existing note: refresh frontmatter values without dropping properties the user added.
+    const freshRendered = await this.templating_service.render(pageTemplate, context);
+    const fmBlock = (text: string) => (text.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? '').replace(/[ \t]+$/gm, '').trim();
+    const unchanged = fmBlock(freshRendered) === fmBlock(existingContent);
+    const freshFm = unchanged ? null : this.parseFrontmatter(freshRendered);
+    let changed = false;
+    if (freshFm) {
+      // Lists (tags, aliases, ...) are merged: keep what the note already has (incl. your own tags), add new items.
+      const merge = (existing: unknown, fresh: unknown): unknown => {
+        if (Array.isArray(existing) && Array.isArray(fresh)) {
+          const seen = new Set(existing.map(v => JSON.stringify(v)));
+          return [...existing, ...fresh.filter(v => !seen.has(JSON.stringify(v)))];
+        }
+        return fresh;
+      };
+      const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+      const current: Record<string, unknown> = this.app.metadataCache.getFileCache(file)?.frontmatter ?? {};
+      const differs = Object.entries(freshFm).some(([k, v]) => !same(current[k], merge(current[k], v)));
+      if (differs) {
+        await this.app.fileManager.processFrontMatter(file, fm => {
+          for (const [key, value] of Object.entries(freshFm)) {
+            const next = merge(fm[key], value);
+            if (!same(fm[key], next)) fm[key] = next;
+          }
+        });
+        changed = true;
+      }
+    }
+
+    if (renderedHighlights.length > 0) {
+      await this.app.vault.process(file, data => {
+        const base = data.endsWith('\n') ? data : data + '\n';
+        return base + renderedHighlights.map(h => h + '\n\n---\n\n').join('');
+      });
+      changed = true;
+    }
+
+    return { created: false, updated: changed, newHighlights: highlights.length };
+  }
+
+  private parseFrontmatter(rendered: string): Record<string, unknown> | null {
+    const m = rendered.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    if (!m) return null;
+    try {
+      const parsed = parseYaml(m[1]);
+      if (!parsed || typeof parsed !== 'object') return null;
+      // Keep date-like scalars exactly as the template wrote them (YAML parsers may turn them into Date objects)
+      for (const [key, value] of Object.entries(parsed)) {
+        if (value instanceof Date) {
+          const raw = new RegExp(`^${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:[ \t]*(.*)$`, 'm').exec(m[1])?.[1]?.trim() ?? '';
+          parsed[key] = raw.replace(/^["']|["']$/g, '');
+        }
+      }
+      return parsed;
+    } catch (e) {
+      console.warn('[Pocketbook] Could not parse rendered frontmatter:', e);
+      return null;
+    }
+  }
+
+  private async resolveNotePath(context: Record<string, unknown>): Promise<string> {
+    let filenameTemplate = this.settings.filename_template;
+    if (!filenameTemplate || filenameTemplate.trim().length === 0) filenameTemplate = '{{ title }}';
+    let name = sanitizeFileName(await this.templating_service.render(filenameTemplate, context));
+    if (name.length === 0) name = 'Untitled Book';
+    const folder = normalizePath(this.settings.import_folder || '/');
+    return normalizePath(folder === '/' ? `${name}.md` : `${folder}/${name}.md`);
+  }
+
+  /** Path of the note for a book (if it exists). Used by the book detail view. */
+  async findNoteForBook(book: PocketbookCloudBook): Promise<TFile | null> {
+    const path = await this.resolveNotePath(this.buildContext(book, null, null));
+    const f = this.app.vault.getAbstractFileByPath(path);
+    return f instanceof TFile ? f : null;
+  }
+
+  private async ensureCover(book: PocketbookCloudBook): Promise<string> {
+    const remote = book.metadata?.cover?.[0]?.path;
+    if (!this.settings.covers_folder) return remote || '';
+    const file = await this.plugin.covers.ensure(book.title, remote);
+    return file ? file.path : remote || '';
+  }
+
+  private buildContext(book: PocketbookCloudBook, enrichment: EnrichmentData | null, coverPath: string | null): Record<string, any> {
+    const meta: any = book.metadata || {};
     let calibreId = '';
     let hardcoverId = '';
     let hardcoverSlug = '';
     let bookUuid = '';
-
-    if (book.metadata?.book_id && Array.isArray(book.metadata.book_id)) {
-      for (const idStr of book.metadata.book_id) {
+    if (Array.isArray(meta.book_id)) {
+      for (const idStr of meta.book_id) {
+        if (typeof idStr !== 'string') continue;
         if (idStr.startsWith('calibre:')) calibreId = idStr.replace('calibre:', '');
         else if (idStr.startsWith('hardcover-id:')) hardcoverId = idStr.replace('hardcover-id:', '');
         else if (idStr.startsWith('hardcover-slug:')) hardcoverSlug = idStr.replace('hardcover-slug:', '');
@@ -91,96 +325,32 @@ export class PocketbookCloudHighlightsImporter {
       }
     }
 
-    // Prepare metadata extraction
-    const authors = book.metadata.authors;
-
-    // Covers
-    const coverUrl = (book.metadata?.cover && book.metadata.cover.length > 0) ? book.metadata.cover[0].path : '';
-    let coverImagePath = '';
-    if (coverUrl && this.settings.covers_folder) {
-      try {
-        coverImagePath = await this.downloadCoverImage(coverUrl, book.title, this.settings.covers_folder);
-      } catch (e) { console.error("Cover download failed", e); }
-    }
-
-    const finalCoverUrl = coverImagePath ? coverImagePath : (coverUrl || '');
-    console.log(`[Pocketbook] Title: "${book.title}", CoverPath: "${finalCoverUrl}"`);
-
-    // Tags
-    const collectionTags = (book.collections ?? '').split(',').filter((t: string) => t.length > 0);
-    console.log(`[Pocketbook] Collection Tags: ${collectionTags}`);
-
-    // --- Open Library Integration ---
-    // Fetch if description is missing OR to get rating/tags
-    let description = this.cleanDescription(
-      (book.metadata as any)?.description || (book.metadata as any)?.annotation || (book.metadata as any)?.summary ||
-      (book as any).description || (book as any).annotation || (book as any).summary || ''
-    );
-    let rating = null;
-    const additionalTags: string[] = [];
-
-    try {
-      if (book.title && authors) {
-        // Normalize author: Handle "Last, First" -> "First Last" and arrays
-        let authorSearch = '';
-        if (Array.isArray(authors)) {
-          authorSearch = authors.length > 0 ? authors[0] : '';
-        } else {
-          authorSearch = authors;
-        }
-
-        if (authorSearch.includes(',')) {
-          const parts = authorSearch.split(',');
-          if (parts.length === 2) {
-            authorSearch = `${parts[1].trim()} ${parts[0].trim()}`;
-          }
-        }
-
-        console.log(`[Pocketbook] Searching OL for Title: "${book.title}", Author: "${authorSearch}"`);
-        const olBook = await this.ol_client.searchBook(book.title, authorSearch);
-        console.log(`[Pocketbook] OL Search Result for "${book.title}":`, olBook ? 'Found' : 'Not Found');
-        if (olBook) {
-          if (olBook.ratings_average) rating = olBook.ratings_average;
-          if (olBook.subject && Array.isArray(olBook.subject)) {
-            console.log(`[Pocketbook] OL Subjects found: ${olBook.subject.length}`);
-            additionalTags.push(...olBook.subject.slice(0, 5));
-          }
-
-          // Capture page count from Open Library for accurate tracking
-          if (olBook.number_of_pages_median && this.plugin.tracker && this.settings.enableTracking) {
-            const existingPageCount = await this.plugin.tracker.getDatabase().getBookPageCount(book.fast_hash);
-            if (!existingPageCount) {
-              console.log(`[Pocketbook] OL Pages for "${book.title}": ${olBook.number_of_pages_median}`);
-              await this.plugin.tracker.getDatabase().setBookPageCount(book.fast_hash, olBook.number_of_pages_median);
-              await this.plugin.tracker.getDatabase().save();
-            } else {
-              console.log(`[Pocketbook] Keeping existing page count for "${book.title}": ${existingPageCount} (Ignoring OL: ${olBook.number_of_pages_median})`);
-            }
-          }
-
-          if (!description || additionalTags.length === 0) {
-            const olWork = await this.ol_client.getWorkDetails(olBook.key);
-            if (olWork) {
-              if (olWork.description && !description) description = typeof olWork.description === 'string' ? olWork.description : olWork.description.value;
-              if (olWork.subjects && Array.isArray(olWork.subjects) && additionalTags.length === 0) additionalTags.push(...olWork.subjects.slice(0, 5));
-            }
-          }
-        }
-      }
-    } catch (e) {
-      console.warn('Open Library enrichment failed', e);
-    }
+    // The API has returned collections both as a comma-separated string and as an array.
+    const rawCollections: unknown = book.collections;
+    const collectionList: unknown[] = Array.isArray(rawCollections)
+      ? rawCollections
+      : typeof rawCollections === 'string'
+        ? rawCollections.split(',')
+        : [];
+    const collectionTags = collectionList
+      .map((c: any) => (typeof c === 'string' ? c : c?.name ?? c?.title ?? ''))
+      .map((t: string) => String(t).trim())
+      .filter((t: string) => t.length > 0);
 
     const sanitizeTag = (tag: string) => tag.trim().replace(/\s+/g, '-').replace(/[^\w\-]/g, '');
-    const allTags = [...new Set([...collectionTags, ...additionalTags])].map(sanitizeTag).filter(t => t.length > 0);
-    console.log(`[Pocketbook] Final Tags: ${JSON.stringify(allTags)}`);
+    const allTags = [...new Set([...collectionTags, ...(enrichment?.subjects ?? [])])].map(sanitizeTag).filter(t => t.length > 0);
 
-    // Context Object for Liquid
-    const context = {
+    const description = this.cleanDescription(
+      meta.description || meta.annotation || meta.summary || (book as any).description || (book as any).annotation || enrichment?.description || ''
+    );
+    const cover = coverPath ?? meta.cover?.[0]?.path ?? '';
+
+    return {
       title: book.title,
-      authors: Array.isArray(book.metadata.authors) ? book.metadata.authors : [book.metadata.authors],
-      isbn: book.metadata.isbn,
-      year: book.metadata.year,
+      authors: Array.isArray(meta.authors) ? meta.authors : [meta.authors].filter(Boolean),
+      isbn: meta.isbn,
+      year: meta.year,
+      publisher: meta.publisher,
       id: book.id,
       fast_hash: book.fast_hash,
       calibre_id: calibreId,
@@ -188,135 +358,135 @@ export class PocketbookCloudHighlightsImporter {
       hardcover_slug: hardcoverSlug,
       book_uuid: bookUuid,
       tags: allTags,
-      description: this.cleanDescription(description),
-      rating: rating,
+      description,
+      rating: enrichment?.rating ?? null,
+      pages: enrichment?.pages ?? null,
       read_url: `https://cloud.pocketbook.digital/reader_new/?${book.fast_hash}`,
-      cover_url: finalCoverUrl.replace(/["']/g, '').replace(/ /g, '%20'), // Encode spaces for standard markdown links
+      cover_url: String(cover).replace(/["']/g, '').replace(/ /g, '%20'), // Encode spaces for standard markdown links
       uploaded_at: this.formatDate(book.created_at),
-      progress: (book as any).read_percent ?? parseFloat((book as any).percent || '0') ?? (book.read_status === 'read' ? 100 : 0),
-      status: book.read_status
+      progress: bookProgress(book),
+      status: book.read_status,
     };
+  }
 
-    // 2. Render Filename
-    let filenameTemplate = this.settings.filename_template;
-    if (!filenameTemplate || filenameTemplate.trim().length === 0) filenameTemplate = '{{ title }}';
-
-    let renderedFilename = await this.templating_service.render(filenameTemplate, context);
-    // Sanitize filename
-    renderedFilename = renderedFilename.replace(/[\\/:*?"<>|]/g, '').trim();
-    if (renderedFilename.length === 0) renderedFilename = 'Untitled Book';
-
-    const folder = this.settings.import_folder;
-    if (!this.app.vault.getAbstractFileByPath(folder)) await this.app.vault.createFolder(folder);
-
-    const filePath = `${folder}/${renderedFilename}.md`;
-    const file = this.app.vault.getAbstractFileByPath(filePath);
-
-    // 3. Render Page Content
-    let pageContent = '';
-    const pageTemplate = this.settings.page_template.trim().length > 0 ? this.settings.page_template : TemplatingService.getDefaultPageTemplate();
-
-    if (file instanceof TFile) {
-      // Merge logic: Read existing content
-      const existingContent = await this.app.vault.read(file);
-
-      // Re-render the page template to get fresh frontmatter
-      const freshRendered = await this.templating_service.render(pageTemplate, context);
-
-      // Extract frontmatter from fresh render
-      const freshFmMatch = freshRendered.match(/^---\n([\s\S]*?)\n---/);
-      const existingFmMatch = existingContent.match(/^---\n([\s\S]*?)\n---/);
-
-      if (freshFmMatch && existingFmMatch) {
-        // Replace old frontmatter with new frontmatter, keep rest of content
-        pageContent = existingContent.replace(/^---\n[\s\S]*?\n---/, freshFmMatch[0]);
-      } else {
-        // Fallback: keep existing
-        pageContent = existingContent;
-      }
-    } else {
-      // New File
-      pageContent = await this.templating_service.render(pageTemplate, context);
-    }
-
-    // 4. Render Highlights
+  private async renderHighlights(book: PocketbookCloudBook, highlights: PocketbookCloudNote[]): Promise<string[]> {
     try {
       if (this.settings.sort_by === 'date') {
-        highlights.sort((a, b) => (new Date(a.mark?.created || 0).getTime()) - (new Date(b.mark?.created || 0).getTime()));
+        highlights.sort((a, b) => new Date(a.mark?.created || 0).getTime() - new Date(b.mark?.created || 0).getTime());
       } else {
         highlights.sort((a, b) => CFI.compare(this.cfi(a.quotation.begin), this.cfi(b.quotation.begin)));
       }
-    } catch (e) { highlights.sort((a, b) => +a.quotation?.updated - +b.quotation?.updated); }
+    } catch (e) {
+      highlights.sort((a, b) => +a.quotation?.updated - +b.quotation?.updated);
+    }
 
-    const highlightTemplate = this.settings.highlight_template.trim().length > 0 ? this.settings.highlight_template : TemplatingService.getDefaultHighlightTemplate();
-    const renderedHighlights: string[] = [];
-
+    const template = this.settings.highlight_template.trim().length > 0 ? this.settings.highlight_template : TemplatingService.getDefaultHighlightTemplate();
+    const moment = (globalThis as any).moment;
+    const out: string[] = [];
     for (const h of highlights) {
-      const hContext = {
-        uuid: h.uuid,
-        quote: (h.quotation?.text ?? ''),
-        note: (h.note?.text ?? ''),
-        color: h.color?.value,
-        created_at: (window as any).moment ? (window as any).moment(h.mark.created * 1000).utc().format('YYYY-MM-DD HH:mm:ss [UTC]') : new Date(h.mark.created * 1000).toISOString(),
-        view_url: `https://cloud.pocketbook.digital/reader_new/?${book.fast_hash}`
-      };
-      renderedHighlights.push(await this.templating_service.render(highlightTemplate, hContext));
+      const created = Number(h.mark?.created) * 1000;
+      out.push(
+        await this.templating_service.render(template, {
+          uuid: h.uuid,
+          quote: h.quotation?.text ?? '',
+          note: h.note?.text ?? '',
+          color: h.color?.value,
+          created_at: Number.isFinite(created)
+            ? moment
+              ? moment(created).utc().format('YYYY-MM-DD HH:mm:ss [UTC]')
+              : new Date(created).toISOString()
+            : '',
+          view_url: `https://cloud.pocketbook.digital/reader_new/?${book.fast_hash}`,
+        })
+      );
     }
+    return out;
+  }
 
-    // 5. Merge and Write
-    const cleanPageContent = pageContent.endsWith('\n') ? pageContent : pageContent + '\n';
+  // ---------- Open Library enrichment (cached on disk) ----------
 
-    // Identify existing highlights to avoid duplicates
-    const existingHighlightIds = new Set<string>();
-    const regex = /%%begin-highlight-(.+?)%%/g;
-    let match;
-    while ((match = regex.exec(cleanPageContent)) !== null) {
-      if (match[1]) existingHighlightIds.add(match[1]);
-    }
+  private get enrichmentPath(): string {
+    return normalizePath(`${this.settings.cacheFolder || 'PocketbookCache'}/openlibrary-index.json`);
+  }
 
-    let highlightsToAppend = '';
-    for (let i = 0; i < highlights.length; i++) {
-      if (!existingHighlightIds.has(highlights[i].uuid)) {
-        highlightsToAppend += renderedHighlights[i] + '\n\n---\n\n';
+  private async loadEnrichmentCache(): Promise<Record<string, EnrichmentData>> {
+    if (this.enrichmentCache) return this.enrichmentCache;
+    this.enrichmentCache = {};
+    try {
+      if (await this.app.vault.adapter.exists(this.enrichmentPath)) {
+        this.enrichmentCache = JSON.parse(await this.app.vault.adapter.read(this.enrichmentPath)) || {};
       }
+    } catch (e) {
+      console.warn('[Pocketbook] Could not read Open Library cache:', e);
     }
+    return this.enrichmentCache!;
+  }
 
-    const finalContent = cleanPageContent + highlightsToAppend;
+  private enrichmentDirty = false;
 
-    if (file instanceof TFile) {
-      if (finalContent !== cleanPageContent) { // Only modify if added highlights
-        await this.app.vault.modify(file, finalContent);
-      }
-    } else {
-      await this.app.vault.create(filePath, finalContent);
+  private async saveEnrichmentCache(): Promise<void> {
+    if (!this.enrichmentDirty || !this.enrichmentCache) return;
+    try {
+      const folder = normalizePath(this.settings.cacheFolder || 'PocketbookCache');
+      if (!(await this.app.vault.adapter.exists(folder))) await this.app.vault.createFolder(folder);
+      await this.app.vault.adapter.write(this.enrichmentPath, JSON.stringify(this.enrichmentCache, null, 1));
+      this.enrichmentDirty = false;
+    } catch (e) {
+      console.warn('[Pocketbook] Could not save Open Library cache:', e);
     }
   }
+
+  private async getEnrichment(book: PocketbookCloudBook): Promise<EnrichmentData | null> {
+    const cache = await this.loadEnrichmentCache();
+    const cached = cache[book.fast_hash];
+    // re-check books that found nothing after a week
+    if (cached && (cached.subjects.length > 0 || cached.rating || Date.now() - Date.parse(cached.fetchedAt) < 7 * 864e5)) {
+      return cached;
+    }
+
+    const data: EnrichmentData = { rating: null, subjects: [], description: '', pages: null, fetchedAt: new Date().toISOString() };
+    try {
+      const authors: unknown = book.metadata?.authors;
+      let authorSearch = Array.isArray(authors) ? authors[0] || '' : (authors as string) || '';
+      if (authorSearch.includes(',')) {
+        const parts = authorSearch.split(',');
+        if (parts.length === 2) authorSearch = `${parts[1].trim()} ${parts[0].trim()}`;
+      }
+      if (book.title && authorSearch) {
+        const olBook = await this.ol_client.searchBook(book.title, authorSearch);
+        if (olBook) {
+          if (olBook.ratings_average) data.rating = olBook.ratings_average;
+          if (Array.isArray(olBook.subject)) data.subjects = olBook.subject.slice(0, 5);
+          if (olBook.number_of_pages_median) data.pages = olBook.number_of_pages_median;
+          if (data.subjects.length === 0 || !data.description) {
+            const olWork = await this.ol_client.getWorkDetails(olBook.key);
+            if (olWork) {
+              if (olWork.description) data.description = typeof olWork.description === 'string' ? olWork.description : olWork.description.value;
+              if (Array.isArray(olWork.subjects) && data.subjects.length === 0) data.subjects = olWork.subjects.slice(0, 5);
+            }
+          }
+        }
+      }
+    } catch (e) {
+      console.warn('[Pocketbook] Open Library enrichment failed for', book.title, e);
+      return cached ?? null;
+    }
+
+    // Use Open Library's page count for tracking if the user has not set one
+    if (data.pages && this.settings.enableTracking) {
+      const db = this.plugin.tracker.getDatabase();
+      if (!(await db.getBookPageCount(book.fast_hash))) await db.setBookPageCount(book.fast_hash, data.pages);
+    }
+
+    cache[book.fast_hash] = data;
+    this.enrichmentDirty = true;
+    return data;
+  }
+
+  // ---------- helpers ----------
 
   private cfi(cfi: string) {
     return new CFI(cfi.substring(cfi.indexOf('epubcfi')));
-  }
-
-  private async downloadCoverImage(url: string, title: string, folder: string): Promise<string> {
-    const sanitizedTitle = title.replace(/[\\/:*?"<>|]/g, "");
-    const fileName = `${sanitizedTitle}.jpg`;
-    const filePath = folder ? `${folder}/${fileName}` : fileName;
-    const existingFile = this.app.vault.getAbstractFileByPath(filePath);
-    if (existingFile instanceof TFile) return filePath;
-
-    if (folder && !this.app.vault.getAbstractFileByPath(folder)) await this.createFolder(folder);
-
-    try {
-      const response = await requestUrl({ url: url });
-      if (response.status === 200) {
-        await this.app.vault.createBinary(filePath, response.arrayBuffer);
-        return filePath;
-      }
-    } catch (e) { }
-    return '';
-  }
-
-  private async createFolder(folder: string) {
-    await this.app.vault.createFolder(folder);
   }
 
   private cleanDescription(desc: string): string {
@@ -328,29 +498,14 @@ export class PocketbookCloudHighlightsImporter {
 
   private formatDate(timestamp: any): string {
     if (!timestamp) return '';
-    try {
-      console.log(`[Pocketbook] Parsing Date: ${timestamp} (${typeof timestamp})`);
-      let dateObj: Date;
-      if (typeof timestamp === 'number') {
-        if (timestamp < 9466848000000) {
-          dateObj = new Date(timestamp * 1000);
-        } else {
-          dateObj = new Date(timestamp);
-        }
-      } else {
-        // Try parsing string
-        dateObj = new Date(timestamp);
-      }
-
-      if (isNaN(dateObj.getTime())) {
-        console.warn(`[Pocketbook] Invalid Date parsed from: ${timestamp}`);
-        return 'Invalid Date';
-      }
-
-      return (window as any).moment ? (window as any).moment(dateObj).format('YYYY-MM-DD HH:mm:ss') : dateObj.toISOString();
-    } catch (e) {
-      console.error("Date parsing error", e);
-      return 'Error Date';
+    let dateObj: Date;
+    if (typeof timestamp === 'number') {
+      dateObj = new Date(timestamp < 9466848000000 ? timestamp * 1000 : timestamp);
+    } else {
+      dateObj = new Date(timestamp);
     }
+    if (isNaN(dateObj.getTime())) return '';
+    const moment = (globalThis as any).moment;
+    return moment ? moment(dateObj).format('YYYY-MM-DD HH:mm:ss') : dateObj.toISOString();
   }
 }

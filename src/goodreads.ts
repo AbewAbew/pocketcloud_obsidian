@@ -33,6 +33,8 @@ export interface GoodreadsBookData {
     reviews: GoodreadsReview[];
     goodreadsUrl: string;
     similarBooks: SimilarBook[];
+    coverUrl?: string;
+    publishedYear?: number | null;
 }
 
 export interface GoodreadsSearchResult {
@@ -231,8 +233,15 @@ export class GoodreadsClient {
         try {
             // Append timestamp to prevent caching if requested
             const finalUrl = bustCache
-                ? (url.includes('?') ? `${url}& t=${Date.now()} ` : `${url}?t = ${Date.now()} `)
+                ? (url.includes('?') ? `${url}&t=${Date.now()}` : `${url}?t=${Date.now()}`)
                 : url;
+
+            // Goodreads pages go through the Vercel proxy first (renders like a real browser).
+            if (finalUrl.startsWith('https://www.goodreads.com/') || finalUrl.startsWith('https://goodreads.com/')) {
+                const proxyHtml = await this.fetchViaHtmlProxy(finalUrl);
+                if (proxyHtml) return proxyHtml;
+                console.warn('[Goodreads] Proxy failed, falling back to direct fetch');
+            }
 
             const response = await requestUrl({
                 url: finalUrl,
@@ -248,13 +257,36 @@ export class GoodreadsClient {
             if (response.status === 200) {
                 return response.text;
             } else {
-                console.error(`[Goodreads] HTTP error: ${response.status} `);
+                console.error(`[Goodreads] HTTP error: ${response.status}`);
                 return null;
             }
         } catch (error) {
             console.error('[Goodreads] Fetch error:', error);
             return null;
         }
+    }
+
+    private async fetchViaHtmlProxy(url: string): Promise<string | null> {
+        const proxyUrl = `https://goodreads-proxy.vercel.app/api/html?url=${encodeURIComponent(url)}`;
+        console.log(`[Goodreads] Fetching via Proxy: ${proxyUrl}`);
+        try {
+            const response = await requestUrl({
+                url: proxyUrl,
+                method: 'GET',
+                throw: false,
+                headers: { accept: 'application/json' },
+            });
+            if (response.status !== 200) {
+                console.error(`[Goodreads] Proxy HTTP error: ${response.status}`);
+                return null;
+            }
+            const json = typeof response.json === 'object' ? response.json : JSON.parse(response.text);
+            if (json?.success && json.html) return json.html as string;
+            console.error('[Goodreads] Proxy returned unsuccessful response:', json);
+        } catch (error) {
+            console.error('[Goodreads] Proxy error:', error);
+        }
+        return null;
     }
 
     /**
@@ -493,6 +525,54 @@ export class GoodreadsClient {
             results.push({ id, title, author, ratingsCount });
         }
 
+        if (results.length === 0) {
+            results.push(...this.parseModernSearchResults(html));
+        }
+
+        return results;
+    }
+
+    /**
+     * Goodreads' newer (React) search page: <div class="Book" data-testid="book-item-..."> blocks.
+     */
+    private parseModernSearchResults(html: string): GoodreadsSearchResult[] {
+        const results: GoodreadsSearchResult[] = [];
+        const blockRegex = /<div class="Book" data-testid="book-item-[^"]*">([\s\S]*?)(?=<div class="Book" data-testid="book-item-|<\/ul>)/g;
+        const seen = new Set<string>();
+        let block: RegExpExecArray | null;
+        while ((block = blockRegex.exec(html)) !== null) {
+            const b = block[1];
+            const t = /data-testid="book-item-title"[^>]*>\s*<a[^>]*href="[^"]*\/book\/show\/(\d+)[^"]*"[^>]*>([\s\S]*?)<\/a>/.exec(b);
+            if (!t || seen.has(t[1])) continue;
+            seen.add(t[1]);
+
+            const authors: string[] = [];
+            const authorRegex = /ContributorLink__name"[^>]*>([\s\S]*?)<\/span>/g;
+            let am: RegExpExecArray | null;
+            while ((am = authorRegex.exec(b)) !== null) {
+                authors.push(this.decodeHtml(this.stripHtml(am[1])).replace(/\s+/g, ' '));
+            }
+
+            // e.g. "Average rating of 3.90 stars, 289 thousand ratings"
+            const r = /Average rating of [\d.]+ stars?, ([\d,.]+)\s*(thousand|million)?\s*ratings?/.exec(b);
+            let ratingsCount = 0;
+            if (r) {
+                const mult = r[2] === 'million' ? 1e6 : r[2] === 'thousand' ? 1e3 : 1;
+                ratingsCount = r[2]
+                    ? Math.round(parseFloat(r[1].replace(/,/g, '')) * mult)
+                    : parseInt(r[1].replace(/[,.]/g, '')) || 0;
+            }
+
+            const img = /<img[^>]*src="([^"]*)"/.exec(b);
+            results.push({
+                id: t[1],
+                title: this.decodeHtml(this.stripHtml(t[2])),
+                author: authors.join(', ') || 'Unknown',
+                ratingsCount,
+                coverUrl: img ? img[1].replace(/\._S[XY]\d+_/, '') : undefined,
+            });
+        }
+        if (results.length) console.log(`[Goodreads] Parsed ${results.length} results from new search layout`);
         return results;
     }
 
@@ -877,12 +957,14 @@ export class GoodreadsClient {
             author: contributorData?.name || '',
             averageRating,
             ratingsCount,
-            description: this.stripHtml(bookData?.description || ''),
+            description: this.stripHtml((bookData?.description || '').replace(/<br\s*\/?>/gi, '\n')),
             pageCount,
             genres: genres.slice(0, 5),
             reviews,
             goodreadsUrl: this.baseBookUrl + goodreadsId,
-            similarBooks: resultSimilarBooks
+            similarBooks: resultSimilarBooks,
+            coverUrl: bookData?.imageUrl || undefined,
+            publishedYear: bookData?.details?.publicationTime ? new Date(Number(bookData.details.publicationTime)).getFullYear() : null,
         };
     }
 

@@ -1,6 +1,9 @@
 import { App, Modal, Notice, PluginSettingTab, Setting, TextComponent } from 'obsidian';
 import { PocketbookCloudLoginClient } from './apiclient';
 import PocketbookCloudHighlightsImporterPlugin from './main';
+import { TemplatingService } from './templating';
+import { ConfirmModal } from './views/ConfirmModal';
+import { relativeTime } from './utils/dates';
 
 export interface PocketbookCloudHighlightsImporterPluginSettings {
   username: string;
@@ -39,7 +42,6 @@ export interface PocketbookCloudHighlightsImporterPluginSettings {
   autoSyncInterval: number; // in minutes
 
   // Cache Settings
-
   cacheFolder: string;
 
   // Appearance / Theming
@@ -47,9 +49,14 @@ export interface PocketbookCloudHighlightsImporterPluginSettings {
   useDefaultBookshelfTexture: boolean; // true = use factory wood texture, false = use custom or none
   leatherTexture: string; // Vault path to dark leather seamless texture
   parchmentTexture: string; // Vault path to aged parchment seamless texture
-}
+  accentColor: string; // '' = theme gold
+  spineStyle: 'mixed' | 'cover' | 'cloth' | 'leather';
+  readingSpeedPagesPerHour: number;
+  dailyReviewCount: number;
 
-import { TemplatingService } from './templating';
+  // Status
+  lastSyncResult: { at: string; books: number; newHighlights: number; failed: number } | null;
+}
 
 export const DEFAULT_SETTINGS: PocketbookCloudHighlightsImporterPluginSettings = {
   username: '',
@@ -64,39 +71,35 @@ export const DEFAULT_SETTINGS: PocketbookCloudHighlightsImporterPluginSettings =
   page_template: TemplatingService.getDefaultPageTemplate(),
   highlight_template: TemplatingService.getDefaultHighlightTemplate(),
 
-  // Reading Tracker Defaults
   enableTracking: true,
   dailyReadingGoalPages: 20,
   estimatedPagesPerBook: 300,
   yearlyGoal: 20,
   showStatusBarStreak: true,
 
-  // Dashboard Icon Defaults
   statIconLibrary: 'Attachments/library.svg',
   statIconReading: 'Attachments/reading_now.svg',
   statIconPages: 'Attachments/pages_today.svg',
   statIconStreak: 'Attachments/streak.svg',
 
-  // Hardcover Integration
   hardcover_api_key: '',
-
-  // Goodreads Integration
   goodreadsReviewsLimit: 5,
 
-  // Auto Sync
   enableAutoSync: false,
   autoSyncInterval: 60,
 
-  // Cache Defaults
-  // Cache Defaults
-
   cacheFolder: 'PocketbookCache',
 
-  // Appearance Defaults
   bookshelfTexture: '',
   useDefaultBookshelfTexture: true,
   leatherTexture: '',
   parchmentTexture: '',
+  accentColor: '',
+  spineStyle: 'mixed',
+  readingSpeedPagesPerHour: 40,
+  dailyReviewCount: 5,
+
+  lastSyncResult: null,
 };
 
 export class PocketbookCloudHighlightsImporterSettingTab extends PluginSettingTab {
@@ -107,523 +110,378 @@ export class PocketbookCloudHighlightsImporterSettingTab extends PluginSettingTa
     this.plugin = plugin;
   }
 
-  display(): void {
-    const { containerEl } = this;
+  private get s() {
+    return this.plugin.settings;
+  }
 
-    containerEl.empty();
-
-    containerEl.createEl('h2', { text: 'Settings for Pocketbook Cloud Highlights Importer Plugin' });
-
-    new Setting(containerEl)
-      .setName('Username')
-      .setDesc('The mail address you log in to the pocketbook cloud with')
+  /** Text setting bound to a string key. */
+  private text(container: HTMLElement, name: string, desc: string, key: keyof PocketbookCloudHighlightsImporterPluginSettings, placeholder = '', transform: (v: string) => string = v => v) {
+    return new Setting(container)
+      .setName(name)
+      .setDesc(desc)
       .addText(text =>
         text
-          .setPlaceholder('crocodile@example.com')
-          .setValue(this.plugin.settings.username)
+          .setPlaceholder(placeholder)
+          .setValue(String(this.s[key] ?? ''))
           .onChange(async value => {
-            this.plugin.settings.username = value;
+            (this.s as any)[key] = transform(value);
             await this.plugin.saveSettings();
-          })
-      );
-
-    let shop_name_text_field: TextComponent;
-    new Setting(containerEl)
-      .setName('Credentials')
-      .setDesc('Use this to log in')
-      .addButton(button =>
-        button.setButtonText('Log in').onClick(async () => {
-          new PocketbookCloudHighlightsImporterPasswordInput(this.app, async password => {
-            const api_client = new PocketbookCloudLoginClient(
-              this.plugin,
-              this.plugin.settings.username,
-              password,
-              this.plugin.settings.shop_name,
-              null,
-              null,
-              new Date()
-            );
-            try {
-              await api_client.login();
-            } catch (error) {
-              new Notice(`❌ Error logging in: ${error.message}`);
-              return;
-            }
-
-            this.plugin.settings.access_token = await api_client.getAccessToken();
-            this.plugin.settings.access_token_valid_until = api_client.getAccessTokenValidUntil();
-            this.plugin.settings.refresh_token = await api_client.getRefreshToken();
-            await this.plugin.saveSettings();
-
-            shop_name_text_field.setValue(this.plugin.settings.shop_name);
-
-            new Notice('Logged in successfully');
-          }).open();
-        })
-      );
-
-    new Setting(containerEl)
-      .setName('Shop name')
-      .setDesc(
-        'The name of the shop you are logging in to. Will be auto-filled on login - only change if that does not work well and you know what you are doing.'
-      )
-      .addText(text => {
-        shop_name_text_field = text;
-        text
-          .setPlaceholder('')
-          .setValue(this.plugin.settings.shop_name)
-          .onChange(async value => {
-            this.plugin.settings.shop_name = value;
-            await this.plugin.saveSettings();
-          });
-        return text;
-      });
-
-    new Setting(containerEl)
-      .setName('Import Folder')
-      .setDesc('The folder the plugin will write to. The folder should be empty, do not store other data here.')
-      .addText(text =>
-        text
-          .setPlaceholder('Enter your folder path from vault root')
-          .setValue(this.plugin.settings.import_folder)
-          .onChange(async value => {
-            this.plugin.settings.import_folder = value.replace(/^\//, '');
-            await this.plugin.saveSettings();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName('Covers Folder')
-      .setDesc('Folder to download cover images to. Defaults to "Attachments".')
-      .addText(text =>
-        text
-          .setPlaceholder('Attachments')
-          .setValue(this.plugin.settings.covers_folder)
-          .onChange(async value => {
-            // filter out leading slashes
-            this.plugin.settings.covers_folder = value.replace(/^\//, '');
-            await this.plugin.saveSettings();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName('Sort Highlights By')
-      .setDesc('Choose how highlights should be ordered within the note.')
-      .addDropdown(dropdown =>
-        dropdown
-          .addOption('location', 'Location in Book (Standard)')
-          .addOption('date', 'Date Created (Chronological)')
-          .setValue(this.plugin.settings.sort_by)
-          .onChange(async (value) => {
-            this.plugin.settings.sort_by = value as 'location' | 'date';
-            await this.plugin.saveSettings();
-          })
-      );
-
-    containerEl.createEl('h3', { text: 'Templating' });
-
-    new Setting(containerEl)
-      .setName('File Name Template')
-      .setDesc('Template for the note filename (without extension).')
-      .addText(text =>
-        text
-          .setPlaceholder('{{ title }}')
-          .setValue(this.plugin.settings.filename_template)
-          .onChange(async value => {
-            this.plugin.settings.filename_template = value;
-            await this.plugin.saveSettings();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName('Page Template')
-      .setDesc('Template for the entire note content. Leave empty to use default.')
-      .addTextArea(text => {
-        text
-          .setPlaceholder('...')
-          .setValue(this.plugin.settings.page_template || TemplatingService.getDefaultPageTemplate())
-          .onChange(async value => {
-            this.plugin.settings.page_template = value;
-            await this.plugin.saveSettings();
-          });
-        text.inputEl.rows = 15;
-        text.inputEl.cols = 50;
-        return text;
-      });
-
-    new Setting(containerEl)
-      .setName('Highlight Template')
-      .setDesc('Template for individual highlight blocks. Leave empty to use default.')
-      .addTextArea(text => {
-        text
-          .setPlaceholder('...')
-          .setValue(this.plugin.settings.highlight_template || TemplatingService.getDefaultHighlightTemplate())
-          .onChange(async value => {
-            this.plugin.settings.highlight_template = value;
-            await this.plugin.saveSettings();
-          });
-        text.inputEl.rows = 10;
-        text.inputEl.cols = 50;
-        return text;
-      });
-
-    // Reading Tracker Settings
-    containerEl.createEl('h3', { text: 'Reading Tracker' });
-
-    new Setting(containerEl)
-      .setName('Enable Reading Tracker')
-      .setDesc('Track your reading progress and display statistics.')
-      .addToggle(toggle =>
-        toggle
-          .setValue(this.plugin.settings.enableTracking)
-          .onChange(async value => {
-            this.plugin.settings.enableTracking = value;
-            await this.plugin.saveSettings();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName('Daily Reading Goal (pages)')
-      .setDesc('Set a daily reading goal in estimated pages.')
-      .addText(text =>
-        text
-          .setPlaceholder('20')
-          .setValue(this.plugin.settings.dailyReadingGoalPages.toString())
-          .onChange(async value => {
-            const num = parseInt(value) || 20;
-            this.plugin.settings.dailyReadingGoalPages = num;
-            await this.plugin.saveSettings();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName('Yearly Reading Goal (books)')
-      .setDesc('Target number of books to complete this year.')
-      .addText(text =>
-        text
-          .setPlaceholder('20')
-          .setValue((this.plugin.settings.yearlyGoal || 20).toString())
-          .onChange(async value => {
-            const num = parseInt(value) || 20;
-            this.plugin.settings.yearlyGoal = num;
-            await this.plugin.saveSettings();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName('Estimated Pages per Book')
-      .setDesc('Average pages per book (used to estimate reading progress since we only have percentages).')
-      .addText(text =>
-        text
-          .setPlaceholder('300')
-          .setValue(this.plugin.settings.estimatedPagesPerBook.toString())
-          .onChange(async value => {
-            const num = parseInt(value) || 300;
-            this.plugin.settings.estimatedPagesPerBook = num;
-            await this.plugin.saveSettings();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName('Enable Automatic Sync')
-      .setDesc('Automatically check for and import new highlights.')
-      .addToggle(toggle =>
-        toggle
-          .setValue(this.plugin.settings.enableAutoSync)
-          .onChange(async value => {
-            this.plugin.settings.enableAutoSync = value;
-            await this.plugin.saveSettings();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName('Sync Interval (minutes)')
-      .setDesc('How often to run the automatic sync.')
-      .addText(text =>
-        text
-          .setPlaceholder('60')
-          .setValue(this.plugin.settings.autoSyncInterval.toString())
-          .onChange(async value => {
-            const num = parseInt(value) || 60;
-            this.plugin.settings.autoSyncInterval = num;
-            await this.plugin.saveSettings();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName('Show Streak in Status Bar')
-      .setDesc('Display your reading streak in the Obsidian status bar.')
-      .addToggle(toggle =>
-        toggle
-          .setValue(this.plugin.settings.showStatusBarStreak)
-          .onChange(async value => {
-            this.plugin.settings.showStatusBarStreak = value;
-            await this.plugin.saveSettings();
-          })
-      );
-
-    // Dashboard Icons
-    containerEl.createEl('h4', { text: 'Dashboard Icons' });
-
-    new Setting(containerEl)
-      .setName('Library Icon')
-      .setDesc('Path to SVG file for the "My Library" stat card.')
-      .addText(text =>
-        text
-          .setPlaceholder('Attachments/library.svg')
-          .setValue(this.plugin.settings.statIconLibrary)
-          .onChange(async value => {
-            this.plugin.settings.statIconLibrary = value;
-            await this.plugin.saveSettings();
-          })
-      );
-
-
-    new Setting(containerEl)
-      .setName('Reading Now Icon')
-      .setDesc('Path to SVG file for the "Reading Now" stat card.')
-      .addText(text =>
-        text
-          .setPlaceholder('Attachments/reading_now.svg')
-          .setValue(this.plugin.settings.statIconReading)
-          .onChange(async value => {
-            this.plugin.settings.statIconReading = value;
-            await this.plugin.saveSettings();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName('Pages Today Icon')
-      .setDesc('Path to SVG file for the "Pages Today" stat card.')
-      .addText(text =>
-        text
-          .setPlaceholder('Attachments/pages_today.svg')
-          .setValue(this.plugin.settings.statIconPages)
-          .onChange(async value => {
-            this.plugin.settings.statIconPages = value;
-            await this.plugin.saveSettings();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName('Day Streak Icon')
-      .setDesc('Path to SVG file for the "Day Streak" stat card.')
-      .addText(text =>
-        text
-          .setPlaceholder('Attachments/streak.svg')
-          .setValue(this.plugin.settings.statIconStreak)
-          .onChange(async value => {
-            this.plugin.settings.statIconStreak = value;
-            await this.plugin.saveSettings();
-          })
-      );
-
-    // Data Management
-    containerEl.createEl('h4', { text: 'Data Management' });
-
-    new Setting(containerEl)
-      .setName('Clear Today\'s Activities')
-      .setDesc('Remove all reading activities recorded today. Useful for testing.')
-      .addButton(button =>
-        button
-          .setButtonText('Clear Today')
-          .onClick(async () => {
-            const db = this.plugin.tracker.getDatabase();
-            const today = new Date().toISOString().split('T')[0];
-            const activities = await db.getRecentActivities(100);
-            const todayActivities = activities.filter(a => a.date === today);
-
-            // Remove today's activities by clearing and re-adding non-today ones
-            const allActivities = await db.getRecentActivities(1000);
-            const otherActivities = allActivities.filter(a => a.date !== today);
-            await db.clearActivities();
-            for (const activity of otherActivities) {
-              // Re-add activities from other days
-              // This is a simplified approach - activities will be regenerated on next sync
-            }
-            await db.save();
-            new Notice(`Cleared ${todayActivities.length} activities from today.`);
-          })
-      );
-
-    new Setting(containerEl)
-      .setName('Reset All Tracking Data')
-      .setDesc('⚠️ Delete all reading history, streaks, and statistics. Cannot be undone!')
-      .addButton(button =>
-        button
-          .setButtonText('Reset All')
-          .setWarning()
-          .onClick(async () => {
-            await this.plugin.tracker.getDatabase().resetAll();
-            new Notice('All tracking data has been reset!');
-          })
-      );
-
-
-
-    // Metadata Cache Settings
-    containerEl.createEl('h3', { text: 'Metadata Cache' });
-
-
-
-    new Setting(containerEl)
-      .setName('Cache Folder')
-      .setDesc('Folder to store the split metadata cache files.')
-      .addText(text =>
-        text
-          .setPlaceholder('PocketbookCache')
-          .setValue(this.plugin.settings.cacheFolder)
-          .onChange(async value => {
-            // Remove leading slashes
-            this.plugin.settings.cacheFolder = value.replace(/^\//, '');
-            await this.plugin.saveSettings();
-          })
-      );
-
-    // Hardcover Integration
-    containerEl.createEl('h3', { text: 'Hardcover Integration' });
-
-    new Setting(containerEl)
-      .setName('Hardcover API Key')
-      .setDesc('Enter your Hardcover API key (starts with "Bearer"). Get it from hardcover.app/settings')
-      .addText(text =>
-        text
-          .setPlaceholder('Bearer ...')
-          .setValue(this.plugin.settings.hardcover_api_key)
-          .onChange(async value => {
-            this.plugin.settings.hardcover_api_key = value;
-            await this.plugin.saveSettings();
-          })
-      );
-
-    // Goodreads Integration
-    containerEl.createEl('h3', { text: 'Goodreads Integration' });
-
-    new Setting(containerEl)
-      .setName('Number of Reviews to Show')
-      .setDesc('Maximum number of Goodreads reviews to display in the book detail view.')
-      .addText(text =>
-        text
-          .setPlaceholder('5')
-          .setValue(this.plugin.settings.goodreadsReviewsLimit.toString())
-          .onChange(async value => {
-            const num = parseInt(value) || 5;
-            this.plugin.settings.goodreadsReviewsLimit = num;
-            await this.plugin.saveSettings();
-          })
-      );
-
-    // Appearance / Theming
-    containerEl.createEl('h3', { text: 'Appearance' });
-
-    new Setting(containerEl)
-      .setName('Use Default Bookshelf Texture')
-      .setDesc('Enable the factory "Dark Academia" wood texture for the Library bookshelf.')
-      .addToggle(toggle =>
-        toggle
-          .setValue(this.plugin.settings.useDefaultBookshelfTexture)
-          .onChange(async value => {
-            this.plugin.settings.useDefaultBookshelfTexture = value;
-            await this.plugin.saveSettings();
-            this.display(); // Refresh to show/hide custom texture setting
-          })
-      );
-
-    // Only show custom texture path if not using default
-    if (!this.plugin.settings.useDefaultBookshelfTexture) {
-      new Setting(containerEl)
-        .setName('Custom Bookshelf Texture')
-        .setDesc('Path to a seamless/tileable image in your vault (e.g., "Attachments/my-texture.jpg"). Leave empty for no texture (solid color).')
-        .addText(text =>
-          text
-            .setPlaceholder('Attachments/wood.jpg')
-            .setValue(this.plugin.settings.bookshelfTexture)
-            .onChange(async value => {
-              this.plugin.settings.bookshelfTexture = value.replace(/^\//, '');
-              await this.plugin.saveSettings();
-            })
-        );
-
-      new Setting(containerEl)
-        .setName('Reset to Default Texture')
-        .setDesc('Restore the original Dark Academia wood texture.')
-        .addButton(button =>
-          button
-            .setButtonText('Reset to Default')
-            .onClick(async () => {
-              this.plugin.settings.useDefaultBookshelfTexture = true;
-              this.plugin.settings.bookshelfTexture = '';
-              await this.plugin.saveSettings();
-              this.display();
-              new Notice('Bookshelf texture reset to default.');
-            })
-        );
-    }
-    // Leather Texture
-    new Setting(containerEl)
-      .setName('Leather Texture')
-      .setDesc('Path to a dark leather seamless texture in your vault (used for Book Detail modal background, meta cards). Leave empty for CSS gradient fallback.')
-      .addText(text =>
-        text
-          .setPlaceholder('Attachments/leather.jpg')
-          .setValue(this.plugin.settings.leatherTexture)
-          .onChange(async value => {
-            this.plugin.settings.leatherTexture = value.replace(/^\//, '');
-            await this.plugin.saveSettings();
-            await this.plugin.applyTheme();
-          })
-      );
-
-    // Parchment Texture
-    new Setting(containerEl)
-      .setName('Parchment Texture')
-      .setDesc('Path to an aged paper/parchment seamless texture in your vault (used for book descriptions, review cards). Leave empty for CSS gradient fallback.')
-      .addText(text =>
-        text
-          .setPlaceholder('Attachments/parchment.jpg')
-          .setValue(this.plugin.settings.parchmentTexture)
-          .onChange(async value => {
-            this.plugin.settings.parchmentTexture = value.replace(/^\//, '');
-            await this.plugin.saveSettings();
-            await this.plugin.applyTheme();
           })
       );
   }
-} // End of SettingTab
+
+  /** Number setting bound to a numeric key. */
+  private number(container: HTMLElement, name: string, desc: string, key: keyof PocketbookCloudHighlightsImporterPluginSettings, fallback: number, min = 1) {
+    return new Setting(container)
+      .setName(name)
+      .setDesc(desc)
+      .addText(text => {
+        text.inputEl.type = 'number';
+        text.inputEl.min = String(min);
+        text
+          .setPlaceholder(String(fallback))
+          .setValue(String(this.s[key] ?? fallback))
+          .onChange(async value => {
+            const n = parseInt(value);
+            (this.s as any)[key] = Number.isFinite(n) && n >= min ? n : fallback;
+            await this.plugin.saveSettings();
+          });
+      });
+  }
+
+  private toggle(container: HTMLElement, name: string, desc: string, key: keyof PocketbookCloudHighlightsImporterPluginSettings, after?: () => void) {
+    return new Setting(container)
+      .setName(name)
+      .setDesc(desc)
+      .addToggle(t =>
+        t.setValue(Boolean(this.s[key])).onChange(async value => {
+          (this.s as any)[key] = value;
+          await this.plugin.saveSettings();
+          after?.();
+        })
+      );
+  }
+
+  private stripSlash = (v: string) => v.trim().replace(/^\/+/, '').replace(/\/+$/, '');
+
+  display(): void {
+    const { containerEl } = this;
+    containerEl.empty();
+    containerEl.addClass('pocketbook-settings');
+
+    this.renderAccount(containerEl);
+
+    // ---------------- Import ----------------
+    new Setting(containerEl).setName('Import').setHeading();
+    this.text(containerEl, 'Notes folder', 'Where book notes with your highlights are created. Use a dedicated folder.', 'import_folder', 'Books', this.stripSlash);
+    this.text(containerEl, 'Covers folder', 'Book covers are downloaded here (they are shown by the dashboard and library too).', 'covers_folder', 'Attachments', this.stripSlash);
+    new Setting(containerEl)
+      .setName('Sort highlights by')
+      .setDesc('Order of newly imported highlights inside a note.')
+      .addDropdown(d =>
+        d
+          .addOption('location', 'Location in book')
+          .addOption('date', 'Date created')
+          .setValue(this.s.sort_by)
+          .onChange(async value => {
+            this.s.sort_by = value as 'location' | 'date';
+            await this.plugin.saveSettings();
+          })
+      );
+
+    // ---------------- Templates ----------------
+    new Setting(containerEl).setName('Templates').setHeading();
+    containerEl.createEl('p', {
+      cls: 'setting-item-description pocketbook-settings-hint',
+      text: 'Liquid templates. Page fields: title, authors, isbn, year, publisher, tags, description, rating, pages, cover_url, read_url, progress, status, uploaded_at. Highlight fields: uuid, quote, note, color, created_at, view_url. Keep the %%begin-highlight-{{ uuid }}%% marker - it prevents duplicates.',
+    });
+    this.text(containerEl, 'File name', 'Template for the note file name (without .md).', 'filename_template', '{{ title }}');
+
+    const templateArea = (name: string, key: 'page_template' | 'highlight_template', fallback: () => string, rows: number) => {
+      new Setting(containerEl)
+        .setName(name)
+        .setClass('pocketbook-template-setting')
+        .addExtraButton(b =>
+          b
+            .setIcon('rotate-ccw')
+            .setTooltip('Reset to default')
+            .onClick(async () => {
+              if (!(await ConfirmModal.ask(this.app, { title: `Reset ${name.toLowerCase()}?`, message: 'Your custom template will be replaced by the default.', confirmText: 'Reset' }))) return;
+              this.s[key] = fallback();
+              await this.plugin.saveSettingsNow();
+              this.display();
+            })
+        )
+        .addTextArea(text => {
+          text.setValue(this.s[key] || fallback()).onChange(async value => {
+            this.s[key] = value;
+            await this.plugin.saveSettings();
+          });
+          text.inputEl.rows = rows;
+          text.inputEl.addClass('pocketbook-template-input');
+        });
+    };
+    templateArea('Page template', 'page_template', TemplatingService.getDefaultPageTemplate, 14);
+    templateArea('Highlight template', 'highlight_template', TemplatingService.getDefaultHighlightTemplate, 10);
+
+    // ---------------- Sync ----------------
+    new Setting(containerEl).setName('Automatic sync').setHeading();
+    this.toggle(containerEl, 'Sync automatically', 'Import new highlights and reading progress in the background (also shortly after Obsidian starts).', 'enableAutoSync');
+    this.number(containerEl, 'Sync interval (minutes)', 'How often the background sync runs (minimum 5).', 'autoSyncInterval', 60, 5);
+
+    // ---------------- Tracker ----------------
+    new Setting(containerEl).setName('Reading tracker').setHeading();
+    this.toggle(containerEl, 'Track reading progress', 'Record progress on every sync for streaks, heatmap, calendar and statistics.', 'enableTracking');
+    this.number(containerEl, 'Daily goal (pages)', 'Shown as a progress ring on the dashboard.', 'dailyReadingGoalPages', 20);
+    this.number(containerEl, 'Yearly goal (books)', 'Books to finish this year.', 'yearlyGoal', 20);
+    this.number(containerEl, 'Default pages per book', 'Used to turn percentages into pages when a book has no page count yet.', 'estimatedPagesPerBook', 300);
+    this.toggle(containerEl, 'Show streak in status bar', 'Click it to open the dashboard.', 'showStatusBarStreak');
+    this.number(containerEl, 'Reading speed estimate (pages/hour)', 'Used until your real speed can be measured from timed sessions (frequent auto-sync helps).', 'readingSpeedPagesPerHour', 40);
+    this.number(containerEl, 'Daily highlight review', 'How many highlights the Highlights hub brings back each day.', 'dailyReviewCount', 5);
+
+    // ---------------- Integrations ----------------
+    new Setting(containerEl).setName('Book information').setHeading();
+    new Setting(containerEl)
+      .setName('Hardcover API key')
+      .setDesc(createFragment(f => {
+        f.appendText('Optional. Adds covers, descriptions and genres from ');
+        f.createEl('a', { text: 'hardcover.app', href: 'https://hardcover.app/account/api' });
+        f.appendText('. Paste the key including "Bearer".');
+      }))
+      .addText(text => {
+        text.inputEl.type = 'password';
+        text
+          .setPlaceholder('Bearer …')
+          .setValue(this.s.hardcover_api_key)
+          .onChange(async value => {
+            this.s.hardcover_api_key = value.trim();
+            await this.plugin.saveSettings();
+          });
+      });
+    this.number(containerEl, 'Goodreads reviews shown', 'Reviews shown at first in the book details (more can be loaded).', 'goodreadsReviewsLimit', 5);
+
+    // ---------------- Appearance ----------------
+    new Setting(containerEl).setName('Appearance').setHeading();
+    new Setting(containerEl)
+      .setName('Accent colour')
+      .setDesc('Colour of progress bars, highlights and buttons. Reset to use the classic gold.')
+      .addColorPicker(c =>
+        c.setValue(this.s.accentColor || '#d4af37').onChange(async value => {
+          this.s.accentColor = value;
+          await this.plugin.saveSettings();
+        })
+      )
+      .addExtraButton(b =>
+        b
+          .setIcon('rotate-ccw')
+          .setTooltip('Classic gold')
+          .onClick(async () => {
+            this.s.accentColor = '';
+            await this.plugin.saveSettingsNow();
+            await this.plugin.applyTheme();
+            this.display();
+          })
+      );
+    new Setting(containerEl)
+      .setName('Book spines')
+      .setDesc('How books look in the library spine view. Spines are generated from each book\'s cover.')
+      .addDropdown(d =>
+        d
+          .addOption('mixed', 'Mixed shelf (paperbacks, cloth, leather)')
+          .addOption('cover', 'Paperback (cover art)')
+          .addOption('cloth', 'Cloth hardcover')
+          .addOption('leather', 'Leather bound')
+          .setValue(this.s.spineStyle || 'mixed')
+          .onChange(async value => {
+            this.s.spineStyle = value as PocketbookCloudHighlightsImporterPluginSettings['spineStyle'];
+            await this.plugin.saveSettings();
+          })
+      );
+    this.toggle(containerEl, 'Default bookshelf texture', 'Use the built-in dark wood texture for the library.', 'useDefaultBookshelfTexture', () => this.display());
+    if (!this.s.useDefaultBookshelfTexture) {
+      this.text(containerEl, 'Custom bookshelf texture', 'Seamless image in your vault. Leave empty for a plain colour.', 'bookshelfTexture', 'Attachments/wood.jpg', this.stripSlash);
+    }
+    this.text(containerEl, 'Leather texture', 'Seamless image for the book details background. Empty = gradient.', 'leatherTexture', 'Attachments/leather.jpg', this.stripSlash);
+    this.text(containerEl, 'Parchment texture', 'Seamless image for descriptions and reviews. Empty = gradient.', 'parchmentTexture', 'Attachments/parchment.jpg', this.stripSlash);
+
+    const icons = containerEl.createEl('details', { cls: 'pocketbook-settings-details' });
+    icons.createEl('summary', { text: 'Dashboard icons (optional SVG files)' });
+    this.text(icons, 'Library icon', 'Vault path of an SVG/PNG.', 'statIconLibrary', 'Attachments/library.svg');
+    this.text(icons, 'Reading now icon', 'Vault path of an SVG/PNG.', 'statIconReading', 'Attachments/reading_now.svg');
+    this.text(icons, 'Pages today icon', 'Vault path of an SVG/PNG.', 'statIconPages', 'Attachments/pages_today.svg');
+    this.text(icons, 'Streak icon', 'Vault path of an SVG/PNG.', 'statIconStreak', 'Attachments/streak.svg');
+
+    // ---------------- Data ----------------
+    new Setting(containerEl).setName('Data').setHeading();
+    this.text(containerEl, 'Cache folder', 'Goodreads data, Open Library data, wishlist and the offline library list.', 'cacheFolder', 'PocketbookCache', this.stripSlash);
+    new Setting(containerEl)
+      .setName("Clear today's activity")
+      .setDesc("Removes only today's reading entries; the next sync measures today again.")
+      .addButton(b =>
+        b.setButtonText('Clear today').onClick(async () => {
+          const removed = await this.plugin.tracker.getDatabase().clearTodayActivities();
+          this.plugin.events.trigger('data-changed');
+          await this.plugin.updateStatusBar();
+          new Notice(`Cleared ${removed} activit${removed === 1 ? 'y' : 'ies'} from today.`);
+        })
+      );
+    new Setting(containerEl)
+      .setName('Reset all tracking data')
+      .setDesc('Deletes reading history, streaks, statistics and page counts. Your notes are not touched.')
+      .addButton(b =>
+        b
+          .setButtonText('Reset…')
+          .setWarning()
+          .onClick(async () => {
+            const ok = await ConfirmModal.ask(this.app, {
+              title: 'Reset all tracking data?',
+              message: 'All reading history, streaks, statistics and page counts will be deleted.\n\nThis cannot be undone.',
+              confirmText: 'Delete everything',
+              danger: true,
+            });
+            if (!ok) return;
+            await this.plugin.tracker.getDatabase().resetAll();
+            this.plugin.events.trigger('data-changed');
+            await this.plugin.updateStatusBar();
+            new Notice('All tracking data has been reset.');
+          })
+      );
+  }
+
+  private renderAccount(containerEl: HTMLElement) {
+    new Setting(containerEl).setName('Pocketbook Cloud account').setHeading();
+
+    const loggedIn = Boolean(this.s.access_token || this.s.refresh_token);
+    const status = containerEl.createDiv({ cls: `pocketbook-account-card ${loggedIn ? 'is-connected' : 'is-disconnected'}` });
+    const dot = status.createDiv({ cls: 'pocketbook-account-dot' });
+    dot.setAttr('aria-hidden', 'true');
+    const info = status.createDiv({ cls: 'pocketbook-account-info' });
+    if (loggedIn) {
+      info.createDiv({ cls: 'pocketbook-account-title', text: `Connected${this.s.shop_name ? ` via ${this.s.shop_name}` : ''}` });
+      info.createDiv({ cls: 'pocketbook-account-sub', text: this.s.username });
+      const last = this.s.lastSyncResult;
+      info.createDiv({
+        cls: 'pocketbook-account-sub',
+        text: last
+          ? `Last sync ${relativeTime(last.at)} · ${last.books} books · ${last.newHighlights} new highlights${last.failed ? ` · ${last.failed} failed` : ''}`
+          : 'Not synced yet',
+      });
+    } else {
+      info.createDiv({ cls: 'pocketbook-account-title', text: 'Not connected' });
+      info.createDiv({ cls: 'pocketbook-account-sub', text: 'Enter your e-mail and log in to start importing.' });
+    }
+
+    this.text(containerEl, 'E-mail', 'The address you use for Pocketbook Cloud.', 'username', 'reader@example.com', v => v.trim());
+
+    let shopField: TextComponent | null = null;
+    const auth = new Setting(containerEl).setName(loggedIn ? 'Session' : 'Log in').setDesc('Your password is only used to log in and is never stored.');
+    auth.addButton(b =>
+      b
+        .setButtonText(loggedIn ? 'Log in again' : 'Log in')
+        .setCta()
+        .onClick(() => {
+          if (!this.s.username) {
+            new Notice('Enter your e-mail address first.');
+            return;
+          }
+          new PocketbookCloudHighlightsImporterPasswordInput(this.app, this.s.username, async password => {
+            const client = new PocketbookCloudLoginClient(this.plugin, this.s.username, password, this.s.shop_name, null, null, new Date());
+            await client.login(); // throws -> shown in the modal
+            await this.plugin.saveSettingsNow();
+            shopField?.setValue(this.s.shop_name);
+            new Notice('✅ Logged in to Pocketbook Cloud');
+            this.display();
+          }).open();
+        })
+    );
+    if (loggedIn) {
+      auth.addButton(b =>
+        b.setButtonText('Sync now').onClick(async () => {
+          b.setDisabled(true).setButtonText('Syncing…');
+          await this.plugin.syncNow();
+          this.display();
+        })
+      );
+      auth.addExtraButton(b =>
+        b
+          .setIcon('log-out')
+          .setTooltip('Log out')
+          .onClick(async () => {
+            this.s.access_token = '';
+            this.s.refresh_token = '';
+            this.s.access_token_valid_until = new Date(0);
+            await this.plugin.saveSettingsNow();
+            new Notice('Logged out of Pocketbook Cloud');
+            this.display();
+          })
+      );
+    }
+
+    const shop = new Setting(containerEl)
+      .setName('Shop')
+      .setDesc('Filled in automatically when you log in. Only change it if logging in picks the wrong shop.')
+      .addText(text => {
+        shopField = text;
+        text.setValue(this.s.shop_name).onChange(async value => {
+          this.s.shop_name = value;
+          await this.plugin.saveSettings();
+        });
+      });
+    shop.settingEl.addClass('pocketbook-setting-minor');
+  }
+}
 
 export class PocketbookCloudHighlightsImporterPasswordInput extends Modal {
-  password: string;
-  onSubmit: (result: string) => void;
+  private password = '';
 
-  constructor(app: App, onSubmit: (result: string) => void) {
+  constructor(app: App, private username: string, private onSubmit: (password: string) => Promise<void>) {
     super(app);
-    this.onSubmit = onSubmit;
   }
 
   onOpen() {
-    const { contentEl } = this;
+    const { contentEl, titleEl } = this;
+    this.modalEl.addClass('pocketbook-login-modal');
+    titleEl.setText('Log in to Pocketbook Cloud');
+    contentEl.createEl('p', { cls: 'setting-item-description', text: `${this.username} · your password is not stored.` });
 
-    contentEl.createEl('h2', { text: 'Enter your password (password will not be saved).' });
+    const error = contentEl.createDiv({ cls: 'pocketbook-login-error' });
+    let submitBtn: HTMLButtonElement;
 
-    new Setting(contentEl).setName('Password').addText(text =>
-      text.onChange(value => {
-        this.password = value;
-      })
-    );
+    const submit = async () => {
+      if (!this.password) return;
+      error.empty();
+      submitBtn.disabled = true;
+      submitBtn.setText('Logging in…');
+      try {
+        await this.onSubmit(this.password);
+        this.close();
+      } catch (e) {
+        error.setText(e instanceof Error ? e.message : String(e));
+        submitBtn.disabled = false;
+        submitBtn.setText('Log in');
+      }
+    };
 
-    new Setting(contentEl).addButton(btn =>
-      btn
-        .setButtonText('Submit')
-        .setCta()
-        .onClick(() => {
-          this.close();
-          this.onSubmit(this.password);
-        })
-    );
+    new Setting(contentEl).setName('Password').addText(text => {
+      text.inputEl.type = 'password';
+      text.inputEl.autocomplete = 'current-password';
+      text.onChange(value => (this.password = value));
+      text.inputEl.addEventListener('keydown', e => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          submit();
+        }
+      });
+      window.setTimeout(() => text.inputEl.focus(), 50);
+    });
+
+    new Setting(contentEl).addButton(btn => {
+      submitBtn = btn.buttonEl;
+      btn.setButtonText('Log in').setCta().onClick(submit);
+    });
   }
 
   onClose() {
-    const { contentEl } = this;
-    contentEl.empty();
+    this.contentEl.empty();
   }
 }

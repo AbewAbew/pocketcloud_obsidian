@@ -21,7 +21,9 @@ export interface PocketbookCloudBook {
   link: string;
   created_at: Date;
   read_status: string;
-  collections: string;
+  collections: string | unknown[] | null;
+  read_percent?: number;
+  percent?: string;
   metadata: PocketbookCloudBookMetadata;
   mtime?: string;
 }
@@ -78,15 +80,22 @@ export class PocketbookCloudApiClient {
 
   async getBooks(): Promise<PocketbookCloudBook[]> {
     const access_token = await this.login_client.getAccessToken();
-    const books = await requestUrl({
-      url: 'https://cloud.pocketbook.digital/api/v1.0/books?limit=500', //TODO: pagination!
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${access_token}`,
-        'Cache-Control': 'no-cache',
-      },
-    }).then(response => response.json.items);
-
+    const pageSize = 200;
+    const books: PocketbookCloudBook[] = [];
+    // Page through the library (the API caps each response; `offset` selects the page).
+    for (let offset = 0; offset < 10000; offset += pageSize) {
+      const response = await requestUrl({
+        url: `https://cloud.pocketbook.digital/api/v1.0/books?limit=${pageSize}&offset=${offset}`,
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${access_token}`,
+          'Cache-Control': 'no-cache',
+        },
+      });
+      const items: PocketbookCloudBook[] = response.json?.items ?? [];
+      books.push(...items);
+      if (items.length < pageSize) break;
+    }
     return books;
   }
 
@@ -191,7 +200,7 @@ export class PocketbookCloudLoginClient {
   async login() {
     // Validate required parameters
     if (!this.username || this.username.trim() === '') {
-      new Notice('❌ Error: Username is required and cannot be empty');
+      throw new Error('Set your Pocketbook Cloud e-mail address in the plugin settings first.');
     }
 
     if (!this.client_id || this.client_id.trim() === '') {
@@ -202,19 +211,34 @@ export class PocketbookCloudLoginClient {
       new Notice('❌ Error: Client secret is required and cannot be empty');
     }
 
-    const shops: PocketbookCloudShopInfo[] = await fetch(
-      'https://cloud.pocketbook.digital/api/v1.0/auth/login?' +
-      new URLSearchParams({
-        username: this.username,
-        client_id: this.client_id,
-        client_secret: this.client_secret,
-      })
-    )
-      .then(response => response.json())
-      .then(data => {
-        return data;
-      })
-      .then(data => data.providers.filter((item: PocketbookCloudShopInfo) => item.name.includes(this.shop_name)));
+    // Must use Obsidian's requestUrl (not fetch): the Pocketbook API sends no CORS headers,
+    // so a browser fetch from inside Obsidian is blocked.
+    let providers: PocketbookCloudShopInfo[];
+    try {
+      const response = await requestUrl({
+        url:
+          'https://cloud.pocketbook.digital/api/v1.0/auth/login?' +
+          new URLSearchParams({
+            username: this.username,
+            client_id: this.client_id,
+            client_secret: this.client_secret,
+          }),
+        method: 'GET',
+      });
+      providers = response.json?.providers ?? [];
+    } catch (error) {
+      throw new Error(`Could not reach Pocketbook Cloud to look up your shop: ${error?.message ?? error}`);
+    }
+
+    if (providers.length === 0) {
+      throw new Error('No Pocketbook Cloud account found for this email address.');
+    }
+
+    let shops = providers.filter(item => item.name.includes(this.shop_name ?? ''));
+    if (shops.length === 0) {
+      // saved shop name doesn't match any provider any more - try all of them
+      shops = providers;
+    }
 
     const login_responses = await Promise.all(
       shops.map(async shop => {
@@ -259,7 +283,7 @@ export class PocketbookCloudLoginClient {
     // use first defined response, if any
     const login_response = login_responses.filter(response => response.result).first();
     if (!login_response) {
-      throw new Error('Could not log in to Pocketbook Cloud - check if username / password are correct.');
+      throw new Error('Could not log in to Pocketbook Cloud. Open the plugin settings and log in again.');
     }
 
     this.access_token = login_response.result.access_token;
@@ -275,10 +299,25 @@ export class PocketbookCloudLoginClient {
     await this.plugin.saveSettings();
   }
 
+  private loginInFlight: Promise<void> | null = null;
+
   async getAccessToken(): Promise<string> {
+    // Pick up tokens saved by another client instance (e.g. a fresh login from the settings tab).
+    const saved = this.plugin.settings;
+    const savedValidUntil = new Date(saved.access_token_valid_until);
+    if (saved.access_token && savedValidUntil > (this.access_token_valid_until ?? new Date(0))) {
+      this.access_token = saved.access_token;
+      this.refresh_token = saved.refresh_token || this.refresh_token;
+      this.access_token_valid_until = savedValidUntil;
+    }
+
     // check if access token is still valid, use refresh token to get a new one, ...
     if (!this.access_token || this.access_token_valid_until < new Date()) {
-      await this.login();
+      // many parallel requests may need a token at once - only log in once
+      if (!this.loginInFlight) {
+        this.loginInFlight = this.login().finally(() => (this.loginInFlight = null));
+      }
+      await this.loginInFlight;
     }
 
     return this.access_token!!;
