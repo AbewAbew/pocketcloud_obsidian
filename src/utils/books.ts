@@ -19,6 +19,23 @@ export function authorString(book: Partial<PocketbookCloudBook>): string {
     return typeof raw === 'string' ? raw : '';
 }
 
+/**
+ * Authors for display. Pocketbook sometimes stores a name as "First, Last" or "Last,First" (Calibre);
+ * those single-name entries become "First Last". Real lists ("A B, C D") are left alone.
+ */
+export function displayAuthors(book: Partial<PocketbookCloudBook>): string {
+    const raw: unknown = book.metadata?.authors;
+    const list = Array.isArray(raw) ? raw.filter(Boolean).map(String) : typeof raw === 'string' && raw ? [raw] : [];
+    return list
+        .map(a => {
+            const calibre = /^([^,\s]+),([^,\s].*)$/.exec(a.trim());
+            if (calibre) return `${calibre[2].trim()} ${calibre[1]}`;
+            const parts = a.split(',').map(p => p.trim()).filter(Boolean);
+            return parts.length === 2 && parts.every(p => !p.includes(' ')) ? parts.join(' ') : a.trim();
+        })
+        .join(', ');
+}
+
 export function firstAuthor(book: Partial<PocketbookCloudBook>): string {
     const raw: unknown = book.metadata?.authors;
     if (Array.isArray(raw)) return raw[0] || '';

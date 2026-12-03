@@ -6110,3 +6110,148 @@
 .pb-detail-lower.is-pending {
     min-height: 240px;
 }
+
+/* ======================================================================== */
+/* PHONE LAYOUT                                                              */
+/* ======================================================================== */
+
+/* Toolbar close button: only used on phones (desktop keeps Obsidian's own) */
+.pocketbook-library-modal .library-close-btn {
+    display: none;
+}
+
+@media (max-width: 600px) {
+    .pocketbook-library-modal .library-modal {
+        overflow-x: hidden;
+    }
+
+    /* Toolbar: [search][x] / [sort][grid][spines][+] / swipeable filter strip */
+    .pocketbook-library-modal .library-crown-molding {
+        flex-direction: row;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        padding: 10px 12px 12px;
+        position: sticky;
+        top: 0;
+    }
+
+    .pocketbook-library-modal .library-search {
+        order: 1;
+        flex: 1 1 calc(100% - 48px); /* fills the first row next to the close button */
+        min-width: 0;
+        max-width: none;
+        width: auto;
+    }
+
+    .pocketbook-library-modal .library-search-input {
+        height: 40px;
+        font-size: 16px; /* 16px stops iOS from zooming in on focus */
+    }
+
+    .pocketbook-library-modal .library-close-btn {
+        order: 1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex: 0 0 40px;
+        width: 40px;
+        height: 40px;
+        padding: 0;
+        border-radius: 50%;
+        border: 1px solid rgba(212, 175, 55, 0.45);
+        background: rgba(20, 12, 5, 0.85);
+        color: var(--pb-gold, #d4af37);
+        box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.6);
+    }
+
+    .pocketbook-library-modal .library-close-btn svg {
+        width: 20px;
+        height: 20px;
+    }
+
+    /* Obsidian's floating close button sits under the status bar on phones */
+    .pocketbook-library-modal > .modal-close-button {
+        display: none;
+    }
+
+    .pocketbook-library-modal .library-sort {
+        order: 2;
+        flex: 1 1 0;
+        min-width: 0;
+        height: 38px;
+        font-size: 15px;
+    }
+
+    .pocketbook-library-modal .library-view-toggle {
+        order: 3;
+        flex: 0 0 auto;
+        margin: 0;
+        gap: 6px;
+    }
+
+    .pocketbook-library-modal .library-view-toggle .view-toggle-btn,
+    .pocketbook-library-modal .library-view-toggle .library-add-btn {
+        width: 38px;
+        height: 38px;
+        padding: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+    }
+
+    .pocketbook-library-modal .library-view-toggle .library-add-btn {
+        border: 1px solid #6b4d0e;
+        border-radius: 4px;
+        background: linear-gradient(180deg, #d4b06c 0%, #b8924b 50%, #8b6914 100%);
+        color: #2b1f10;
+        font-size: 20px;
+        font-weight: bold;
+        box-shadow: 0 2px 4px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.4);
+    }
+
+    .pocketbook-library-modal .library-filters {
+        order: 4;
+        flex: 1 1 100%;
+        width: 100%;
+        min-width: 0;
+        flex-wrap: nowrap;
+        justify-content: flex-start;
+        gap: 6px;
+        overflow-x: auto;
+        overflow-y: hidden;
+        padding: 2px 0 4px;
+        scrollbar-width: none;
+        -webkit-overflow-scrolling: touch;
+    }
+
+    .pocketbook-library-modal .library-filters::-webkit-scrollbar {
+        display: none;
+    }
+
+    .pocketbook-library-modal .library-modal .filter-tab {
+        flex: 0 0 auto;
+        padding: 7px 11px;
+        font-size: 0.72em;
+        letter-spacing: 0.3px;
+        transform: none;
+    }
+
+    /* Floating close buttons of the other modals: keep them out of the status bar */
+    .pb-detail-modal > .modal-close-button,
+    .pb-completed-modal > .modal-close-button {
+        top: calc(env(safe-area-inset-top, 0px) + 10px);
+    }
+
+    /* Highlights hub: review buttons share the row without squashing their text */
+    .pb-hub .pb-review-buttons {
+        flex-wrap: wrap;
+    }
+
+    .pb-hub .pb-review-btn {
+        flex: 1 1 140px;
+        justify-content: center;
+        white-space: nowrap;
+        padding: 0 12px;
+    }
+}

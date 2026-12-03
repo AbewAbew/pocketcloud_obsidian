@@ -1,4 +1,4 @@
-import { App, Modal, TFile, Notice, Setting } from 'obsidian';
+import { App, Modal, TFile, Notice, Setting, Platform, setIcon } from 'obsidian';
 import PocketbookCloudHighlightsImporterPlugin from '../main';
 import { PocketbookCloudBook } from '../apiclient';
 import { BookDetailModal } from './BookDetailModal';
@@ -182,7 +182,13 @@ export class LibraryModal extends Modal {
             const bookshelf = contentEl.querySelector('.library-bookshelf') as HTMLElement;
             if (bookshelf) this.renderBooks(bookshelf);
         }, 120));
-        window.setTimeout(() => searchInput.focus(), 50);
+        // Don't pop the on-screen keyboard open on phones/tablets
+        if (!Platform.isMobile) window.setTimeout(() => searchInput.focus(), 50);
+
+        // Close button that lives in the toolbar (shown on phones instead of the floating one)
+        const closeBtn = crownMolding.createEl('button', { cls: 'library-close-btn', attr: { 'aria-label': 'Close library' } });
+        setIcon(closeBtn, 'x');
+        closeBtn.addEventListener('click', () => this.close());
 
         // Sort
         const sortSelect = crownMolding.createEl('select', { cls: 'dropdown library-sort', attr: { 'aria-label': 'Sort books' } });

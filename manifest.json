@@ -1,7 +1,7 @@
 {
   "id": "pocketbook-cloud-highlight-importer",
   "name": "Pocketbook Cloud Highlight Importer",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "minAppVersion": "1.4.4",
   "description": "Imports highlights and notes from Pocketbook Cloud, tracks your reading (streaks, heatmap, goals) and shows your library with Goodreads/Hardcover details.",
   "author": "Lena Brüder",

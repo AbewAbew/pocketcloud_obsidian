@@ -5,7 +5,7 @@ import { HardcoverClient, HardcoverBook } from '../hardcover';
 import { GoodreadsBookData } from '../goodreads';
 import { WishlistBook } from '../tracker/WishlistManager';
 import { ConfirmModal } from './ConfirmModal';
-import { bookProgress, bookTitle, firstAuthor, authorString } from '../utils/books';
+import { bookProgress, bookTitle, firstAuthor, displayAuthors } from '../utils/books';
 
 /**
  * Book details: cover, progress, ratings, description, your notes, reviews and similar books.
@@ -168,7 +168,7 @@ export class BookDetailModal extends Modal {
         titleRow.createEl('h2', { text: title, cls: 'book-detail-title' });
         this.renderTitleActions(titleRow);
 
-        info.createEl('p', { text: `by ${authorString(this.book) || gr?.author || 'Unknown author'}`, cls: 'book-detail-author' });
+        info.createEl('p', { text: `by ${displayAuthors(this.book) || gr?.author || 'Unknown author'}`, cls: 'book-detail-author' });
 
         // Ratings
         if (gr && gr.averageRating > 0) {
