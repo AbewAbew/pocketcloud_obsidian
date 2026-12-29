@@ -77,10 +77,10 @@ export const DEFAULT_SETTINGS: PocketbookCloudHighlightsImporterPluginSettings =
   yearlyGoal: 20,
   showStatusBarStreak: true,
 
-  statIconLibrary: 'Attachments/library.svg',
-  statIconReading: 'Attachments/reading_now.svg',
-  statIconPages: 'Attachments/pages_today.svg',
-  statIconStreak: 'Attachments/streak.svg',
+  statIconLibrary: '',
+  statIconReading: '',
+  statIconPages: '',
+  statIconStreak: '',
 
   hardcover_api_key: '',
   goodreadsReviewsLimit: 5,
@@ -306,10 +306,10 @@ export class PocketbookCloudHighlightsImporterSettingTab extends PluginSettingTa
 
     const icons = containerEl.createEl('details', { cls: 'pocketbook-settings-details' });
     icons.createEl('summary', { text: 'Dashboard icons (optional SVG files)' });
-    this.text(icons, 'Library icon', 'Vault path of an SVG/PNG.', 'statIconLibrary', 'Attachments/library.svg');
-    this.text(icons, 'Reading now icon', 'Vault path of an SVG/PNG.', 'statIconReading', 'Attachments/reading_now.svg');
-    this.text(icons, 'Pages today icon', 'Vault path of an SVG/PNG.', 'statIconPages', 'Attachments/pages_today.svg');
-    this.text(icons, 'Streak icon', 'Vault path of an SVG/PNG.', 'statIconStreak', 'Attachments/streak.svg');
+    this.text(icons, 'Library icon', 'Optional vault path of an SVG/PNG (leave empty for built-in gold icon).', 'statIconLibrary', 'Attachments/library.svg');
+    this.text(icons, 'Reading now icon', 'Optional vault path of an SVG/PNG (leave empty for built-in gold icon).', 'statIconReading', 'Attachments/reading_now.svg');
+    this.text(icons, 'Pages today icon', 'Optional vault path of an SVG/PNG (leave empty for built-in gold icon).', 'statIconPages', 'Attachments/pages_today.svg');
+    this.text(icons, 'Streak icon', 'Optional vault path of an SVG/PNG (leave empty for built-in gold icon).', 'statIconStreak', 'Attachments/streak.svg');
 
     // ---------------- Data ----------------
     new Setting(containerEl).setName('Data').setHeading();

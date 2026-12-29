@@ -157,7 +157,16 @@ export class DashboardView extends ItemView {
       (bookId: string) => tracker.getCoverUrlForBook(bookId)
     );
 
-    this.renderStats(root, stats, books.length);
+    const completedCount = books.filter(b => {
+      const p = (b as any).read_percent ?? parseFloat((b as any).percent || '0') ?? 0;
+      return b.read_status === 'read' || p === 100;
+    }).length;
+    const avgReadingPct =
+      currentlyReading.length > 0
+        ? Math.round(currentlyReading.reduce((sum, b) => sum + b.progress, 0) / currentlyReading.length)
+        : 0;
+
+    this.renderStats(root, stats, books.length, completedCount, avgReadingPct);
     await this.renderYearGoal(root);
     await this.renderCurrentlyReading(root, currentlyReading);
     this.renderHeatmapSection(root, analytics);
@@ -193,32 +202,42 @@ export class DashboardView extends ItemView {
 
   // ------------------------------------------------------------------ stat cards
 
-  private renderStats(root: HTMLElement, stats: DashboardStats, libraryCount: number) {
+  private renderStats(root: HTMLElement, stats: DashboardStats, libraryCount: number, completedCount: number, avgReadingPct: number) {
     const section = root.createDiv({ cls: 'pb-section' });
     section.createEl('h3', { cls: 'pb-section-title', text: 'Reading Stats' });
     const grid = section.createDiv({ cls: 'pb-stat-grid' });
 
     const library = this.statCard(grid, { value: String(libraryCount), label: 'My library', icon: '📚', iconType: 'library', hint: 'Open library' });
+    library.createDiv({ cls: 'pb-stat-sub', text: completedCount > 0 ? `${completedCount} finished · view all →` : 'View all books →' });
     library.addEventListener('click', () => new LibraryModal(this.app, this.plugin, this.plugin.tracker.getCachedBooks()).open());
 
-    this.statCard(grid, { value: String(stats.currentlyReading), label: 'Reading now', icon: '📕', iconType: 'reading' });
+    const reading = this.statCard(grid, { value: String(stats.currentlyReading), label: 'Reading now', icon: '📕', iconType: 'reading' });
+    reading.createDiv({
+      cls: 'pb-stat-sub',
+      text: stats.currentlyReading > 0 ? `Avg ${avgReadingPct}% complete` : 'Pick a book to start',
+    });
 
     const goal = this.plugin.settings.dailyReadingGoalPages || 20;
-    const pages = this.statCard(grid, { value: `${stats.estimatedPagesToday}`, label: 'Pages today', icon: '📄', iconType: 'pages' });
     const pct = Math.min(100, Math.round((stats.estimatedPagesToday / goal) * 100));
-    const meter = pages.createDiv({ cls: 'pb-mini-meter', attr: { title: `${stats.estimatedPagesToday} of ${goal} pages` } });
-    meter.createDiv({ cls: 'pb-mini-meter-fill' }).style.width = `${pct}%`;
-    pages.createDiv({ cls: 'pb-stat-sub', text: pct >= 100 ? 'Daily goal reached ✓' : `Goal ${goal}` });
+    const pages = this.statCard(grid, {
+      value: `${stats.estimatedPagesToday}`,
+      label: 'Pages today',
+      icon: '📄',
+      iconType: 'pages',
+      progressRingPct: pct,
+      progressRingTitle: `${stats.estimatedPagesToday} of ${goal} pages (${pct}%)`,
+    });
+    pages.createDiv({ cls: 'pb-stat-sub', text: pct >= 100 ? 'Daily goal reached ✓' : `Goal ${goal} pages` });
     if (pct >= 100) pages.addClass('is-complete');
 
-    const streak = this.statCard(grid, { value: String(stats.currentStreak), label: stats.currentStreak === 1 ? 'Day streak' : 'Day streak', icon: '🔥', iconType: 'streak' });
+    const streak = this.statCard(grid, { value: String(stats.currentStreak), label: 'Day streak', icon: '🔥', iconType: 'streak' });
     streak.createDiv({ cls: 'pb-stat-sub', text: stats.longestStreak > 0 ? `Best ${stats.longestStreak}` : 'Read today to start' });
     if (stats.currentStreak === 0) streak.addClass('is-idle');
   }
 
   private statCard(
     container: HTMLElement,
-    data: { value: string; label: string; icon: string; iconType: IconType; hint?: string }
+    data: { value: string; label: string; icon: string; iconType: IconType; hint?: string; progressRingPct?: number; progressRingTitle?: string }
   ): HTMLElement {
     const card = container.createDiv({ cls: 'pb-stat-card' });
     if (data.hint) {
@@ -234,26 +253,100 @@ export class DashboardView extends ItemView {
       });
     }
     const icon = card.createDiv({ cls: 'pb-stat-icon' });
-    this.loadStatIcon(icon, data.iconType, data.icon);
-    card.createDiv({ cls: 'pb-stat-value', text: data.value });
+    this.loadStatIcon(icon, data.iconType);
+    if (data.progressRingPct !== undefined) {
+      const wrap = card.createDiv({ cls: 'pb-stat-ring-wrap', attr: { title: data.progressRingTitle ?? '' } });
+      const radius = 21;
+      const circumference = 2 * Math.PI * radius;
+      const offset = circumference * (1 - Math.max(0, Math.min(100, data.progressRingPct)) / 100);
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('viewBox', '0 0 50 50');
+      svg.setAttribute('class', 'pb-stat-ring');
+      svg.setAttribute('aria-hidden', 'true');
+      const track = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      track.setAttribute('class', 'pb-stat-ring-track');
+      track.setAttribute('cx', '25');
+      track.setAttribute('cy', '25');
+      track.setAttribute('r', String(radius));
+      svg.appendChild(track);
+      const fill = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      fill.setAttribute('class', 'pb-stat-ring-fill');
+      fill.setAttribute('cx', '25');
+      fill.setAttribute('cy', '25');
+      fill.setAttribute('r', String(radius));
+      fill.setAttribute('stroke-dasharray', circumference.toFixed(2));
+      fill.setAttribute('stroke-dashoffset', offset.toFixed(2));
+      svg.appendChild(fill);
+      wrap.appendChild(svg);
+      wrap.createDiv({ cls: 'pb-stat-value', text: data.value });
+    } else {
+      card.createDiv({ cls: 'pb-stat-value', text: data.value });
+    }
     card.createDiv({ cls: 'pb-stat-label', text: data.label });
     return card;
   }
 
-  /** Custom SVG/PNG from the vault (settings), otherwise the emoji. */
-  private loadStatIcon(container: HTMLElement, type: IconType, fallbackEmoji: string): void {
+  /** Custom SVG/PNG from the vault (settings), otherwise cohesive antique-gold duotone SVG. */
+  private loadStatIcon(container: HTMLElement, type: IconType): void {
     const s = this.plugin.settings;
+    const legacyDefaults: Record<IconType, string> = {
+      library: 'Attachments/library.svg',
+      reading: 'Attachments/reading_now.svg',
+      pages: 'Attachments/pages_today.svg',
+      streak: 'Attachments/streak.svg',
+    };
     const paths: Record<IconType, string> = {
       library: s.statIconLibrary,
       reading: s.statIconReading,
       pages: s.statIconPages,
       streak: s.statIconStreak,
     };
-    const file = paths[type] ? this.app.vault.getAbstractFileByPath(paths[type]) : null;
+    const configured = (paths[type] || '').trim();
+    const file = configured && configured !== legacyDefaults[type] ? this.app.vault.getAbstractFileByPath(configured) : null;
     if (file instanceof TFile) {
       container.createEl('img', { cls: 'pb-stat-icon-img', attr: { src: this.app.vault.getResourcePath(file), alt: '' } });
     } else {
-      container.createSpan({ cls: 'pb-stat-emoji', text: fallbackEmoji });
+      this.renderGoldStatSvg(container, type);
+    }
+  }
+
+  private renderGoldStatSvg(container: HTMLElement, type: IconType): void {
+    const svgMarkup: Record<IconType, string> = {
+      library: `<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none" class="pb-stat-svg" aria-hidden="true">
+        <rect x="5" y="7" width="5.5" height="22" rx="1.2" fill="currentColor" fill-opacity="0.16" stroke="currentColor" stroke-width="1.4"/>
+        <line x1="5" y1="12" x2="10.5" y2="12" stroke="currentColor" stroke-width="1.1" stroke-opacity="0.65"/>
+        <line x1="5" y1="24" x2="10.5" y2="24" stroke="currentColor" stroke-width="1.1" stroke-opacity="0.65"/>
+        <rect x="12.5" y="9.5" width="5.5" height="19.5" rx="1.2" fill="currentColor" fill-opacity="0.1" stroke="currentColor" stroke-width="1.4"/>
+        <line x1="12.5" y1="14.5" x2="18" y2="14.5" stroke="currentColor" stroke-width="1.1" stroke-opacity="0.65"/>
+        <path d="M20.5 8.5L26 7.5L29.5 28L24 29L20.5 8.5Z" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+        <line x1="21.5" y1="13.5" x2="26.8" y2="12.6" stroke="currentColor" stroke-width="1.1" stroke-opacity="0.65"/>
+        <line x1="3.5" y1="29" x2="32.5" y2="29" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+      </svg>`,
+      reading: `<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none" class="pb-stat-svg" aria-hidden="true">
+        <path d="M18 11.5C15.5 9.2 11.5 8.5 6.5 9.2V26.2C11.5 25.5 15.5 26.2 18 28.5C20.5 26.2 24.5 25.5 29.5 26.2V9.2C24.5 8.5 20.5 9.2 18 11.5Z" fill="currentColor" fill-opacity="0.14" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+        <line x1="18" y1="11.5" x2="18" y2="28.5" stroke="currentColor" stroke-width="1.3"/>
+        <path d="M9.5 13.5C11.8 13.2 13.8 13.6 15.2 14.4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-opacity="0.65"/>
+        <path d="M9.5 17.5C11.8 17.2 13.8 17.6 15.2 18.4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-opacity="0.65"/>
+        <path d="M9.5 21.5C11.5 21.3 13.2 21.6 14.5 22.2" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-opacity="0.65"/>
+        <path d="M26.5 13.5C24.2 13.2 22.2 13.6 20.8 14.4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-opacity="0.65"/>
+        <path d="M26.5 17.5C24.2 17.2 22.2 17.6 20.8 18.4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-opacity="0.65"/>
+        <path d="M22.5 9.2V16.2L24.5 14.6L26.5 16.2V9.2" fill="currentColor" fill-opacity="0.28" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
+      </svg>`,
+      pages: `<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none" class="pb-stat-svg" aria-hidden="true">
+        <path d="M10 6.5H21.5L27.5 12.5V29.5H10V6.5Z" fill="currentColor" fill-opacity="0.14" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+        <path d="M21.5 6.5V12.5H27.5" fill="currentColor" fill-opacity="0.22" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+        <line x1="13.5" y1="16.5" x2="24" y2="16.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-opacity="0.75"/>
+        <line x1="13.5" y1="20.5" x2="24" y2="20.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-opacity="0.75"/>
+        <line x1="13.5" y1="24.5" x2="20" y2="24.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-opacity="0.75"/>
+      </svg>`,
+      streak: `<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none" class="pb-stat-svg" aria-hidden="true">
+        <path d="M18.6 5.5C18.6 5.5 25.5 11.2 25.5 18.4C25.5 24 22.1 28.5 18 29.5C13.9 28.5 10.5 24 10.5 18.8C10.5 15.6 12.1 12.8 13.7 11.1C13.6 13.4 14.8 14.8 15.8 15.2C15.5 11.6 16.8 8.1 18.6 5.5Z" fill="currentColor" fill-opacity="0.15" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/>
+        <path d="M18.2 17.5C18.2 17.5 21.5 20.1 21.5 23.2C21.5 25.7 19.9 27.6 18 28.2C16.1 27.6 14.5 25.7 14.5 23.2C14.5 21.1 16.3 19.1 18.2 17.5Z" fill="currentColor" fill-opacity="0.32" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
+      </svg>`,
+    };
+    const doc = new DOMParser().parseFromString(svgMarkup[type], 'image/svg+xml');
+    if (doc.documentElement && doc.documentElement.nodeName === 'svg') {
+      container.appendChild(document.importNode(doc.documentElement, true));
     }
   }
 
@@ -321,7 +414,15 @@ export class DashboardView extends ItemView {
     for (const book of books) {
       const card = list.createDiv({ cls: 'pb-reading-card', attr: { role: 'button', tabindex: '0', 'aria-label': `Open details for ${book.title}` } });
 
-      const cover = card.createDiv({ cls: 'pb-reading-cover' });
+      const coverWrap = card.createDiv({ cls: 'pb-reading-cover-wrap' });
+      const glowSrc = this.plugin.covers.getLocalSrc(book.title) || book.coverUrl;
+      if (glowSrc) {
+        coverWrap.createEl('img', {
+          cls: 'pb-reading-cover-glow',
+          attr: { src: glowSrc, alt: '', 'aria-hidden': 'true', loading: 'lazy' },
+        });
+      }
+      const cover = coverWrap.createDiv({ cls: 'pb-reading-cover' });
       this.plugin.covers.render(cover, book.title, book.coverUrl);
 
       const body = card.createDiv({ cls: 'pb-reading-body' });
