@@ -1,6 +1,6 @@
 {
   "name": "pocketbook-cloud-highlight-importer",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Pocketbook Cloud Highlight Importer",
   "main": "main.js",
   "scripts": {
